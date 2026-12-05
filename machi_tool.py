@@ -48,7 +48,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "1.130.0"
+VERSION = "1.131.0"
 
 NOM_APP = "Machi Tool"          # ce que lit l'utilisateur
 NOM_COURT = "MachiTool"         # dossiers et fichiers, sans espace ni accent
@@ -397,7 +397,11 @@ CONFIG_DEFAUT = {
     # « laisse l'egaliseur lorsque Spotify joue, tu peux laisser d'autres choses en fond » : le cycle
     # reste sur la musique, les ecrans plein panneau passent dessous
     "panneau_eq_garde": True,
-    "meteo_ville": "",             # vide : le lieu approximatif de la connexion
+    # « une interface de note sur Machi Tool directement, a partir de la soiree (23 h) [...] une petite
+    # fenetre [...] avec un slider de note d'aujourd'hui » -- et les journees qui manquent, en remontant
+    "noter_soir": True,
+    "noter_heure": 23,
+    "meteo_ville": "",          # vide : le lieu approximatif de la connexion
     "meteo_lieu": None,               # la ville situee (nom, latitude, longitude), gardee
     "jarvis_hey": True,               # « Hey Jarvis », le modele anglais d'openWakeWord
     "jarvis_ma_voix": True,           # seulement ta voix apprise, dite a ton volume (voir MA_VOIX_VOLUME)
@@ -12363,6 +12367,367 @@ def _zone_chat(img, t, accent, ecoule):
         else:
             img[y:y + 3, x0:x1] = accent
     _motif(img, CHAT_BOUCHE, x, y + 6, accent, 2)
+
+
+# LA NOTE DU SOIR. « Rajoute une interface de note sur Machi Tool directement,
+# a partir de la soiree (23 h) lorsque le bureau est ouvert (ou l'explorateur
+# Windows ou internet) (donc pas en jeu ou lors d'une video YouTube) qui ouvre
+# une petite fenetre directement sur l'ecran avec un slider de note
+# d'aujourd'hui pour noter rapidement la journee (si des journees manquent il
+# les propose dans la foulee de jour en jour en remontant dans le temps jusqu'a
+# ce que toutes les notes manquantes aient ete remplies). » -- « Tu peux aussi
+# afficher un affichage special sur le panneau LED lorsque cette fenetre pop,
+# avec une reaction a la note en live (petit smiley :3 anime allant de triste a
+# super heureux, 10 animations). »
+#
+# Quelles journees : celles que BrainDebugger donne au releve (PONT["a_noter"] :
+# la journee VECUE et les sept d'avant sans note) -- aujourd'hui d'abord, puis
+# en remontant. La note part par POST /api/machitool/noter (la meme ecriture
+# que l'echelle du site et que Jarvis : de 0 a 10) ; un BrainDebugger d'avant
+# repond 404, elle passe alors par Jarvis, qui sait deja noter une journee.
+# Des dates et des chiffres, jamais un mot du journal.
+NOTER_HEURE = 23                       # a partir de 23 h...
+NOTER_HEURE_BORNES = (18, 23)          # ... (reglable), et jusqu'a NOTES_NUIT_H
+NOTER_PLUS_TARD_S = 30 * 60            # « plus tard » : elle revient une demi-heure apres
+NOTER_PASSEE_S = 20 * 3600             # « je ne sais plus » : ce jour-la ne revient pas ce soir
+NOTER_ABSENT_S = 120                   # personne au clavier depuis 2 min : elle attend son retour
+NOTER_JEU_S = 120                      # un jeu quitte il y a moins de 2 min : pas encore
+NOTER_FONDU_S = 0.25                   # d'une expression a l'autre, sur le panneau
+NOTER_MERCI_S = 1.6                    # « MERCI », une fois la note partie
+SITES_VIDEO = ("youtube", "netflix", "twitch", "prime video", "disney+", "crunchyroll", "vimeo", "dailymotion",
+               "canal+", "molotov", "plex", "jellyfin")
+CLASSES_DU_BUREAU = ("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd")
+NOTER = {"ouverte": False, "jour": None, "note": None, "avant": None, "change": 0.0, "depuis": 0.0,
+         "plus_tard": 0.0, "passes": {}, "merci": None}
+# de 1 (effondre) a 10 (au comble) : la couleur du visage, et le mot de la fenetre
+NOTER_HUMEURS = (((110, 135, 240), "Effondree"), ((125, 125, 240), "Triste"), ((155, 120, 225), "Morose"),
+                 ((175, 160, 205), "Bof"), ((140, 205, 215), "Moyenne"), ((100, 220, 170), "Plutot bien"),
+                 ((150, 230, 100), "Bien"), ((240, 220, 80), "Tres bien"), ((255, 170, 60), "Super"),
+                 ((255, 115, 175), "Genial"))
+
+
+def genre_du_premier_plan(processus, titre, classe=""):
+    """Ce qui est au premier plan, pour la note du soir : « bureau » (le bureau,
+    la barre des taches), « explorateur », « navigateur », « video » (un site de
+    video dans le navigateur : YouTube, Netflix, Twitch...) ou « autre »."""
+    if classe in CLASSES_DU_BUREAU:
+        return "bureau"
+    nom = str(processus or "").strip().lower()
+    nom = nom[:-4] if nom.endswith(".exe") else nom
+    if nom == "explorer":
+        return "explorateur"
+    if nom in NAVIGATEURS:
+        t = str(titre or "").lower()
+        return "video" if any(s in t for s in SITES_VIDEO) else "navigateur"
+    return "autre"
+
+
+def premier_plan_pour_noter():
+    """(genre, plein ecran ?) de la fenetre au premier plan ; hors de Windows : (« autre », False)."""
+    if os.name != "nt":
+        return "autre", False
+    try:
+        import win32gui
+        import win32process
+        h = win32gui.GetForegroundWindow()
+        if not h:
+            return "bureau", False
+        classe, titre = win32gui.GetClassName(h) or "", win32gui.GetWindowText(h) or ""
+        _, pid = win32process.GetWindowThreadProcessId(h)
+        genre = genre_du_premier_plan(_nom_du_processus(pid), titre, classe)
+    except Exception:
+        return "autre", False
+    return genre, plein_ecran_occupe()
+
+
+def journees_a_proposer(maintenant=None):
+    """Les journees a noter, dans l'ordre de la fenetre : aujourd'hui (la
+    journee vecue) d'abord, puis en remontant -- sans celles qu'on vient de
+    passer (« je ne sais plus »). [] sans releve frais."""
+    t = time.time() if maintenant is None else maintenant
+    a = PONT.get("a_noter")
+    if not a or not 0 <= t - float(a.get("recu") or 0) <= NOTES_VIEILLES_S:
+        return []
+    jours = [a["aujourdhui"]] if a.get("aujourdhui") and not a.get("aujourdhui_notee") else []
+    jours += sorted((d for d in a.get("jours") or [] if d != a.get("aujourdhui")), reverse=True)
+    passes = NOTER["passes"]
+    return [d for d in jours if not 0 <= t - float(passes.get(d) or -1e18) <= NOTER_PASSEE_S]
+
+
+def heure_de_noter(cfg, maintenant=None):
+    """Le soir : de `noter_heure` (23 h) jusqu'a NOTES_NUIT_H (5 h)."""
+    t = time.time() if maintenant is None else maintenant
+    debut = max(NOTER_HEURE_BORNES[0], min(NOTER_HEURE_BORNES[1], entier(cfg.get("noter_heure", NOTER_HEURE),
+                                                                        NOTER_HEURE)))
+    h = time.localtime(t).tm_hour
+    return h >= debut or h < NOTES_NUIT_H
+
+
+def note_du_soir_a_ouvrir(cfg, maintenant, premier_plan=premier_plan_pour_noter, inactivite=secondes_inactivite):
+    """Ouvrir la fenetre maintenant ? Le soir, sur le bureau, l'explorateur ou le
+    navigateur -- jamais en jeu, devant une video ou en plein ecran --,
+    quelqu'un au clavier, une journee a noter, et pas de « plus tard » en cours.
+    `premier_plan` et `inactivite` : lus en dernier (ils interrogent Windows)."""
+    if not cfg.get("noter_soir", True) or NOTER["ouverte"] or not _cle_presente(cfg):
+        return False
+    if maintenant < float(NOTER.get("plus_tard") or 0) or not heure_de_noter(cfg, maintenant):
+        return False
+    if 0 <= maintenant - float(PANNEAU.get("jeu_vu") or 0) <= NOTER_JEU_S or not journees_a_proposer(maintenant):
+        return False
+    genre, plein = premier_plan()
+    return genre in ("bureau", "explorateur", "navigateur") and not plein and inactivite() <= NOTER_ABSENT_S
+
+
+def oter_des_a_noter(jour):
+    """`jour` vient d'etre note : la liste d'ici le sait tout de suite."""
+    a = PONT.get("a_noter")
+    if not a:
+        return
+    if jour == a.get("aujourdhui"):
+        a["aujourdhui_notee"] = True
+    a["jours"] = [d for d in a.get("jours") or [] if d != jour]
+
+
+def envoyer_note(cfg, jour, note):
+    """Pose `note` (0 a 10) sur `jour` (AAAA-MM-JJ) dans BrainDebugger ; rend
+    sa phrase (« La journee est notee 7/10. »), ou leve si rien n'est parti.
+    La liste des journees a noter suit : celle que rend le site, sinon celle
+    d'ici sans `jour`. Un BrainDebugger d'avant (404) : par Jarvis."""
+    try:
+        r = _requete_bd("/api/machitool/noter", {"jour": jour, "note": note}, cfg, 20)
+    except urllib.error.HTTPError as e:
+        if e.code != 404:
+            raise
+        _requete_bd("/api/machitool/jarvis", {"texte": "Note la journée du %s : %s/10." % (jour, note),
+                                              "langue": "fr"}, cfg, 90)
+        r = {"texte": "Notee %s/10, par Jarvis." % note}
+    oter_des_a_noter(jour)
+    if isinstance((r or {}).get("a_noter"), dict):
+        recevoir_a_noter(r["a_noter"])
+    return str((r or {}).get("texte") or "Notee %s/10." % note)
+
+
+def etiquette_du_jour(jour, aujourdhui):
+    """Ce que le panneau ecrit au-dessus du visage : CE SOIR, HIER, ou LUN 1/12."""
+    try:
+        if jour == aujourdhui:
+            return "CE SOIR"
+        d, a = _jv._jour_iso(jour), _jv._jour_iso(aujourdhui)
+        if (a - d).days == 1:
+            return "HIER"
+        return "%s %d/%d" % (_jv._JOURS_AG[d.weekday()][:3].upper(), d.day, d.month)
+    except Exception:
+        return ""
+
+
+# --- le :3 du panneau, de 1 a 10 ---
+# Une grille de 13 x 8 cases de 3 x 3 LED (39 x 24) : les sourcils (rang 0),
+# les yeux (rangs 1 a 3, colonnes 1-3 et 9-11), les joues (rang 4), la bouche
+# (rangs 5 a 7, colonnes 3 a 9). Le reste -- larmes, pluie, soupir, coeurs,
+# etincelles, confettis -- au pixel pres.
+_NOTE_X0, _NOTE_Y0, _NOTE_C = 12, 17, 3
+_NOTE_YEUX = {"bloc": ("###", "###", "###"), "ferme": ("...", "###", "..."), "mi": ("...", "###", "###"),
+              "heureux": (".#.", "#.#", "..."), "gauche": ("##.", "##.", "##."), "droite": (".##", ".##", ".##")}
+_NOTE_BOUCHES = {"arc": ("..###..", ".#...#.", "#.....#"), "moue": (".......", "..###..", ".#...#."),
+                 "petite": (".......", "..###..", "......."), "plat": (".......", "#######", "......."),
+                 "petit_omega": (".......", "#..#..#", ".##.##."), "omega": ("#..#..#", "#..#..#", ".##.##."),
+                 "sourire": ("#.....#", ".#...#.", "..###.."), "grand": ("#######", ".#...#.", "..###..")}
+_NOTE_COEUR = (".#.#.", "#####", "#####", ".###.", "..#..")
+_NOTE_LUEUR = []
+
+
+def _note_case(img, motif, col, rang, couleur, dx=0, dy=0):
+    _motif(img, motif, _NOTE_X0 + col * _NOTE_C + dx, _NOTE_Y0 + rang * _NOTE_C + dy, couleur, _NOTE_C)
+
+
+def _note_point(img, x, y, couleur, k=1.0):
+    x, y = int(round(x)), int(round(y))
+    if 0 <= x < PANNEAU_L and 0 <= y < PANNEAU_H and k > 0:
+        img[y, x] = [max(int(a), int(b * k)) for a, b in zip(img[y, x], couleur)]
+
+
+def _note_trait(img, x0, y0, x1, y1, couleur):
+    n = max(abs(x1 - x0), abs(y1 - y0)) + 1
+    for i in range(n):
+        f = i / max(1, n - 1)
+        _note_point(img, x0 + (x1 - x0) * f, y0 + (y1 - y0) * f, couleur)
+
+
+def _note_hasard(i, k=0):
+    """Un nombre fixe de 0 a 1 pour la particule `i` : ses positions ne grouillent pas."""
+    return (math.sin(i * 12.9898 + k * 78.233) * 43758.5453) % 1.0
+
+
+def _note_visage(img, niveau, t, c):
+    """Le :3 du niveau 1 (effondre) a 10 (au comble), couleur `c`, a l'instant t."""
+    yeux, bouche, sourcils, joues, dx, dy = "bloc", "omega", 0, False, 0, 0
+    cligne = chat_cligne(t)
+    if niveau == 1:                                         # effondre : « ╥ ╥ », les larmes coulent, il pleut
+        yeux, bouche, sourcils = "larmes", "arc", 4
+        dy = 1 if math.sin(t * 0.7) > 0.3 else 0
+    elif niveau == 2:                                       # triste : les sourcils inquiets, une larme
+        yeux, bouche, sourcils = ("ferme" if cligne else "bloc"), "moue", 3
+        dy = int(round(0.6 * math.sin(t * 0.9)))
+    elif niveau == 3:                                       # morose : les paupieres lourdes, un soupir
+        yeux, bouche = ("ferme" if cligne else "mi"), "petite"
+    elif niveau == 4:                                       # bof : le regard qui traine d'un cote a l'autre
+        yeux = "ferme" if cligne else ("gauche", "bloc", "droite", "bloc")[int(t / 1.6) % 4]
+        bouche = "plat"
+    elif niveau == 5:                                       # moyenne : le :3 du cycle, tranquille
+        yeux, bouche = ("ferme" if cligne else "bloc"), "petit_omega"
+    elif niveau == 6:                                       # plutot bien : il se balance
+        yeux, bouche = ("ferme" if cligne else "bloc"), "omega"
+        dy = int(round(math.sin(t * 2.2)))
+    elif niveau == 7:                                       # bien : ^ ^, les joues roses, il sautille
+        yeux, bouche, joues = "heureux", "omega", True
+        dy = -int(round(2 * abs(math.sin(t * 3.0))))
+    elif niveau == 8:                                       # tres bien : un grand sourire, des etincelles
+        yeux, bouche, joues = "heureux", "sourire", True
+        dy = -int(round(2 * abs(math.sin(t * 3.4))))
+    elif niveau == 9:                                       # super : la bouche ouverte, des coeurs
+        yeux, bouche, joues = "heureux", "grand", True
+        dy = -int(round(3 * abs(math.sin(t * 4.0))))
+    else:                                                   # au comble : des etoiles plein les yeux, il saute
+        yeux, bouche, joues = "etoile", "grand", True
+        dy = -int(round(5 * abs(math.sin(t * 4.4))))
+    # ce qui passe DERRIERE le visage : la pluie (1), les confettis (10)
+    if niveau == 1:
+        for i in range(16):
+            x = int(_note_hasard(i) * 64)
+            y = (_note_hasard(i, 1) * 64 + t * (18 + 10 * _note_hasard(i, 2))) % 70 - 3
+            for k in range(3):
+                _note_point(img, x - k * 0.3, y - k, (55, 80, 150), 1 - 0.3 * k)
+    if niveau == 10:
+        for i in range(22):
+            x = (_note_hasard(i) * 70 + 4 * math.sin(t * 2 + i)) % 64
+            y = (_note_hasard(i, 1) * 64 + t * (14 + 9 * _note_hasard(i, 2))) % 64
+            r, v, b = teinte_rgb((_note_hasard(i, 3) + t * 0.1) % 1.0)
+            _note_point(img, x, y, (r, v, b))
+            _note_point(img, x + (1 if int(t * 6 + i) % 2 else 0), y + (0 if int(t * 6 + i) % 2 else 1), (r, v, b))
+    # les sourcils, inquiets : « / \ » (le bout du milieu releve), deux LED d'epaisseur
+    if sourcils:
+        y = _NOTE_Y0 + dy + 1
+        for e in (0, 1):
+            _note_trait(img, _NOTE_X0 + 2 + dx, y + e, _NOTE_X0 + 11 + dx, y + e - sourcils, c)
+            _note_trait(img, _NOTE_X0 + 27 + dx, y + e - sourcils, _NOTE_X0 + 36 + dx, y + e, c)
+    # les yeux
+    for col in (1, 9):
+        if yeux == "larmes":                                # « ╥ » : fermes, et deux ruisseaux qui coulent
+            _note_case(img, _NOTE_YEUX["ferme"], col, 1, c, dx, dy)
+            x = _NOTE_X0 + col * _NOTE_C + 4 + dx
+            for k in range(20):
+                f = 0.45 + 0.55 * (0.5 + 0.5 * math.sin(k * 0.9 - t * 7 + col))   # le flot descend
+                _note_point(img, x, _NOTE_Y0 + 9 + dy + k, (110, 190, 255), f * (1 - k / 26.0))
+        elif yeux == "etoile":
+            cx, cy = _NOTE_X0 + col * _NOTE_C + 4 + dx, _NOTE_Y0 + 1 * _NOTE_C + 4 + dy
+            r = 3 + (1 if math.sin(t * 7 + col) > 0 else 0)     # elles scintillent
+            for k in range(-r, r + 1):
+                _note_point(img, cx + k, cy, (255, 240, 120))
+                _note_point(img, cx, cy + k, (255, 240, 120))
+            for k in (-1, 1):
+                _note_point(img, cx + k, cy + k, (255, 255, 200))
+                _note_point(img, cx + k, cy - k, (255, 255, 200))
+        else:
+            _note_case(img, _NOTE_YEUX[yeux], col, 1, c, dx, dy)
+    # les joues
+    if joues:
+        for x in (_NOTE_X0 + 2, _NOTE_X0 + 32):
+            img[_NOTE_Y0 + 13 + dy, max(0, x + dx):x + dx + 5] = (255, 110, 150)
+    # la larme du triste : elle perle sous l'oeil droit, coule, et revient toutes les trois secondes
+    if niveau == 2:
+        ph = (t / 3.0) % 1.0
+        if ph < 0.75:
+            x, y = _NOTE_X0 + 9 * _NOTE_C + 7 + dx, _NOTE_Y0 + 12 + dy + max(0.0, ph - 0.2) * 24
+            _note_point(img, x, y, (120, 200, 255), 1 - 0.5 * ph)
+            _note_point(img, x, y + 1, (120, 200, 255), 0.8 - 0.5 * ph)
+    # la bouche
+    _note_case(img, _NOTE_BOUCHES[bouche], 3, 5, c, dx, dy)
+    if bouche == "grand":                                   # dedans : le noir, et la langue
+        x0, y0 = _NOTE_X0 + 5 * _NOTE_C + dx, _NOTE_Y0 + 6 * _NOTE_C + dy
+        if 0 <= y0 and y0 + 3 <= PANNEAU_H:
+            img[y0:y0 + 3, max(0, x0):x0 + 9] = (40, 8, 18)
+            img[y0 + 1:y0 + 3, max(0, x0 + 2):x0 + 7] = (255, 95, 125)
+    # ce qui passe DEVANT : le soupir (3), les etincelles (8), les coeurs (9)
+    if niveau == 3:
+        ph = (t % 6.0) / 6.0
+        if ph < 0.35:
+            k = ph / 0.35
+            x, y = _NOTE_X0 + 32 + 8 * k, _NOTE_Y0 + 18 - 10 * k
+            for ox, oy in ((0, 0), (1, 0), (2, 0), (1, -1), (0, 1), (1, 1), (2, 1)):
+                _note_point(img, x + ox, y + oy, (170, 170, 200), 1 - k)
+    if niveau == 8:
+        for i, (x, y) in enumerate(((7, 14), (55, 12), (5, 40), (58, 38), (32, 9))):
+            k = max(0.0, math.sin(t * 2.6 + i * 1.7))
+            if k > 0.2:
+                for ox, oy in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)):
+                    _note_point(img, x + ox, y + oy, (255, 250, 200), k if (ox, oy) == (0, 0) else k * 0.6)
+    if niveau == 9:
+        for i in range(4):
+            ph = (t * 0.35 + i / 4.0) % 1.0
+            x = (4 if i % 2 else 55) + 2 * math.sin(t * 2 + i)
+            y = 44 - ph * 40
+            couleur = tuple(int(v * (1 - ph * 0.7)) for v in (255, 80, 130))
+            _motif(img, _NOTE_COEUR, int(round(x)), int(round(y)), couleur)
+
+
+def teinte_rgb(h):
+    """Une couleur vive de teinte h (0 a 1)."""
+    r, v, b = colorsys.hsv_to_rgb(h % 1.0, 0.75, 1.0)
+    return int(r * 255), int(v * 255), int(b * 255)
+
+
+def image_note(niveau, maintenant, etiquette="", merci=False):
+    """Le panneau pendant la note du soir : le :3 du niveau (1 a 10 ; None :
+    pas encore de note, il attend, « ? »), une lueur de sa couleur, l'etiquette
+    du jour en haut (« MERCI » une fois la note partie), la note et dix cases en bas."""
+    import numpy as np
+    t = maintenant
+    img = np.zeros((PANNEAU_H, PANNEAU_L, 3), np.uint8)
+    n = None if niveau is None else max(1, min(10, int(niveau)))
+    c = NOTER_HUMEURS[(n or 5) - 1][0]
+    if not _NOTE_LUEUR:
+        y, x = np.mgrid[0:PANNEAU_H, 0:PANNEAU_L]
+        _NOTE_LUEUR.append(np.clip(1 - np.hypot(x - 31.5, (y - 29) * 1.15) / 30.0, 0, 1) ** 2)
+    force = 0.10 + 0.025 * (n or 3) + 0.04 * math.sin(t * 1.3)
+    img[:] = (_NOTE_LUEUR[0][..., None] * np.array(c, float) * force).astype(np.uint8)
+    _note_visage(img, n or 5, t, c if n else (150, 150, 170))
+    if merci:
+        ecrire_petit(img, "MERCI", None, 2, c)
+    elif etiquette:
+        ecrire_petit(img, etiquette, None, 2, (150, 150, 165))
+    texte = "%d/10" % n if n else "?"
+    x = (PANNEAU_L - (len(texte) * 6 - 1)) // 2
+    ecrire_5x7(img, texte, x, 47, c if n else (150, 150, 165))
+    for i in range(10):                                     # dix cases : la note, d'un coup d'oeil
+        x = 3 + i * 6
+        if n and i < n:
+            img[58:61, x:x + 4] = NOTER_HUMEURS[i][0]
+        else:
+            img[59, x:x + 4] = (40, 42, 55)
+    return img
+
+
+def image_note_du_panneau(maintenant):
+    """Ce que montre le panneau pendant que la fenetre est ouverte (et le temps
+    du « MERCI » apres la derniere note), en fondu d'une note a l'autre ;
+    None sinon."""
+    t = maintenant
+    merci = NOTER.get("merci")
+    en_merci = bool(merci and 0 <= t - merci["t"] <= NOTER_MERCI_S)
+    if not NOTER.get("ouverte") and not en_merci:
+        return None
+    a = PONT.get("a_noter") or {}
+    aujourdhui = a.get("aujourdhui") or time.strftime("%Y-%m-%d", time.localtime(t))
+    if en_merci:
+        return image_note(merci["note"], t, merci=True)
+    etiquette = etiquette_du_jour(NOTER.get("jour"), aujourdhui)
+    img = image_note(NOTER.get("note"), t, etiquette)
+    k = (t - float(NOTER.get("change") or 0)) / NOTER_FONDU_S
+    if 0 <= k < 1 and NOTER.get("avant") != NOTER.get("note"):
+        import numpy as np
+        avant = image_note(NOTER.get("avant"), t, etiquette)
+        img = np.clip(np.round(avant * (1 - k) + img * k), 0, 255).astype(np.uint8)
+    return img
 
 
 def _zone_du_cycle(nom, t, accent, minuteurs, rdv, ecoule, sensibilite=1.0):
@@ -26940,6 +27305,11 @@ def image_du_panneau(cfg, contenu, t):
                 k = max(0.0, reste / 0.6)
                 return np.clip(np.round(effet * k + dessous * (1 - k)), 0, 255).astype(np.uint8)
         return effet
+    # « un affichage special sur le panneau LED lorsque cette fenetre pop » :
+    # la note du soir passe devant tout le reste, le :3 suit le curseur
+    note = image_note_du_panneau(t)
+    if note is not None:
+        return note if eclat is None else assombrir(note, max(PANNEAU_ECLAT_MIN, eclat))
     # le programme du jour passe devant Jarvis : demande (« resume-moi ma
     # journee »), il est actif pendant qu'il le dit
     programme = programme_au_panneau(t)
@@ -29148,6 +29518,8 @@ class Panneau:
         # une seule boucle par interface : refaire_interface en relance une
         g = self.generation
         self.root.after(500, lambda: g == self.generation and self.boule_tic())
+        # « a partir de la soiree (23 h) [...] une petite fenetre [...] pour noter rapidement la journee »
+        self.root.after(5000, lambda: g == self.generation and self.note_soir_tic())
 
     def refaire_interface(self, echelle):
         """Refait l'interface a l'echelle du nouvel ecran.
@@ -33517,6 +33889,28 @@ class Panneau:
                       "(ecran / son / regles).",
                    BRUME, 8, largeur=460).pack(fill="x", pady=(4, 0))
 
+        # « une interface de note sur Machi Tool directement, a partir de la soiree (23 h) »
+        self.titre(f, "la note du soir").pack(fill="x", pady=(18, 4))
+        for cle in ("noter_soir", "noter_heure"):
+            self.cfg.setdefault(cle, CONFIG_DEFAUT[cle])          # une config d'avant n'a pas ces cles
+        self.var_noter_soir = tk.IntVar(value=1 if self.cfg.get("noter_soir", True) else 0)
+        self.case(f, "Le soir, une petite fenetre pour noter la journee", self.var_noter_soir,
+                  self.regler_note_du_soir).pack(fill="x")
+        self.texte(f, "Sur le bureau, l'explorateur ou le navigateur seulement : jamais en jeu, devant une "
+                      "video ou en plein ecran. S'il manque des journees, elle les propose ensuite, en "
+                      "remontant, jusqu'a la derniere. Le panneau LED reagit a la note en direct.",
+                   BRUME, 8, largeur=460).pack(fill="x", pady=(4, 8))
+        v = self.reglette(f, "noter_heure", "A partir de (h)", NOTER_HEURE_BORNES[0], NOTER_HEURE_BORNES[1], 1,
+                          "L'heure ou elle peut s'ouvrir ; elle reste possible jusqu'a 5 h du matin.",
+                          entier=True)
+        v.trace_add("write", lambda *_: self._panneau_reglage_bientot("noter_heure", int(v.get())))
+        self.var_noter_heure = v
+        rang = tk.Frame(f, bg=NUIT)
+        rang.pack(fill="x", pady=(2, 0))
+        self.bouton(rang, "Noter maintenant", self.noter_maintenant, compact=True).pack(side="left")
+        self.txt_note_soir = self.texte(rang, "", BRUME, 8, largeur=320)
+        self.txt_note_soir.pack(side="left", padx=(self.px(10), 0))
+
         # ------------------------------------------------------------------
         # TOUT LE RESTE VIT ENCORE, MAIS NE SE MONTRE PLUS.
         #
@@ -33643,6 +34037,253 @@ class Panneau:
         ETAT["adresse_test"] = ETAT["appareils"][sel[0]][1]
         ETAT["resultat"] = ""
         ETAT["demande"] = "test"
+
+    # ------------------------------------------------------------------
+    #  La note du soir
+    # ------------------------------------------------------------------
+    # « Une petite fenetre directement sur l'ecran avec un slider de note
+    # d'aujourd'hui pour noter rapidement la journee » : une carte posee en bas
+    # a droite, au-dessus de tout ; dix cases (un clic, un glisse, ou les
+    # chiffres du clavier : 1 a 9, 0 pour 10 ; Entree note, Echap remet a
+    # plus tard) ; puis la journee d'avant, s'il en manque, jusqu'a la derniere.
+
+    NOTE_LARGEUR = 340                 # points, avant l'echelle
+
+    def note_soir_tic(self):
+        """Toutes les 5 s : faut-il ouvrir la note du soir ?"""
+        g = self.generation
+        try:
+            f = getattr(self, "fen_note", None)
+            if NOTER["ouverte"] and (f is None or not f.winfo_exists()):
+                NOTER["ouverte"] = False                # l'interface a ete refaite sous elle
+            if not NOTER["ouverte"] and note_du_soir_a_ouvrir(self.cfg, time.time()):
+                self.ouvrir_note_du_soir()
+        except Exception as e:
+            print("Note du soir :", e)
+        self.root.after(5000, lambda: g == self.generation and self.note_soir_tic())
+
+    def ouvrir_note_du_soir(self):
+        """La fenetre, sur la premiere journee a noter ; False s'il n'y en a pas."""
+        jours = journees_a_proposer()
+        if not jours:
+            return False
+        f = getattr(self, "fen_note", None)
+        if f is not None and f.winfo_exists():
+            f.lift()
+            return True
+        tk = self.tk
+        f = tk.Toplevel(self.root, bg=NUIT, highlightthickness=1, highlightbackground=FIL)
+        f.overrideredirect(True)
+        f.attributes("-topmost", True)
+        self.fen_note, self._note_envoi = f, False
+        NOTER.update(ouverte=True, jour=jours[0], note=None, avant=None, change=0.0, depuis=time.time())
+        large = self.px(self.NOTE_LARGEUR)
+        corps = tk.Frame(f, bg=NUIT, padx=self.px(16), pady=self.px(14))
+        corps.pack(fill="both", expand=True)
+        tete = tk.Frame(corps, bg=NUIT)
+        tete.pack(fill="x")
+        tk.Label(tete, text="NOTE DU SOIR", bg=NUIT, fg=BRUME, font=(self.f_mono, 8)).pack(side="left")
+        croix = tk.Label(tete, text="✕", bg=NUIT, fg=BRUME, font=(self.f_ui, 10), cursor="hand2")
+        croix.pack(side="right")
+        croix.bind("<Button-1>", lambda _e: self.note_plus_tard())
+        self.note_titre = tk.Label(corps, text="", bg=NUIT, fg=CRAIE, font=(self.f_titre, 15, "bold"), anchor="w")
+        self.note_titre.pack(fill="x", pady=(self.px(6), 0))
+        self.note_sous = tk.Label(corps, text="", bg=NUIT, fg=BRUME, font=(self.f_ui, 9), anchor="w",
+                                  justify="left", wraplength=large - self.px(32))
+        self.note_sous.pack(fill="x")
+        ligne = tk.Frame(corps, bg=NUIT)
+        ligne.pack(fill="x", pady=(self.px(8), self.px(2)))
+        self.note_chiffre = tk.Label(ligne, text="?", bg=NUIT, fg=BRUME, font=(self.f_titre, 26, "bold"))
+        self.note_chiffre.pack(side="left")
+        tk.Label(ligne, text="/10", bg=NUIT, fg=BRUME, font=(self.f_ui, 11)).pack(side="left", anchor="s",
+                                                                                 pady=(0, self.px(8)))
+        self.note_mot = tk.Label(ligne, text="", bg=NUIT, fg=BRUME, font=(self.f_ui, 11, "bold"))
+        self.note_mot.pack(side="right", anchor="s", pady=(0, self.px(8)))
+        self.note_toile = tk.Canvas(corps, width=large - self.px(32), height=self.px(30), bg=NUIT,
+                                    highlightthickness=0, cursor="hand2")
+        self.note_toile.pack(fill="x")
+        for ev in ("<Button-1>", "<B1-Motion>"):
+            self.note_toile.bind(ev, self._note_clic)
+        self.note_toile.bind("<Configure>", lambda _e: self._note_peindre())
+        boutons = tk.Frame(corps, bg=NUIT)
+        boutons.pack(fill="x", pady=(self.px(12), 0))
+        self.note_btn = tk.Button(boutons, text="Noter", command=self.note_valider, relief="flat", bd=0,
+                                  font=(self.f_ui, 9, "bold"), padx=18, pady=7, cursor="hand2",
+                                  highlightthickness=0)
+        self.note_btn.pack(side="left")
+        self.bouton(boutons, "Plus tard", self.note_plus_tard, compact=True).pack(side="left",
+                                                                                 padx=(self.px(8), 0))
+        self.note_btn_passer = self.bouton(boutons, "Je ne sais plus", self.note_passer, compact=True)
+        self.note_etat = tk.Label(corps, text="", bg=NUIT, fg=BRUME, font=(self.f_ui, 8), anchor="w",
+                                  justify="left", wraplength=large - self.px(32))
+        self.note_etat.pack(fill="x", pady=(self.px(6), 0))
+        f.bind("<Key>", self._note_touche)
+        self._note_montrer()
+        # en bas a droite de l'ecran principal, au-dessus de la barre des taches
+        f.update_idletasks()
+        x0, y0, w, h = self._boule_zone()
+        f.geometry("+%d+%d" % (x0 + w - f.winfo_reqwidth() - self.px(24), y0 + h - f.winfo_reqheight() - self.px(24)))
+        f.focus_force()
+        return True
+
+    def _note_montrer(self):
+        """La journee en cours dans la fenetre : son nom, ce qui reste, le curseur a zero."""
+        jour = NOTER["jour"]
+        auj = (PONT.get("a_noter") or {}).get("aujourdhui") or time.strftime("%Y-%m-%d")
+        reste = max(0, len(journees_a_proposer()) - 1)
+        if jour == auj:
+            self.note_titre.configure(text="Ta journee d'aujourd'hui")
+            sous = "Comment s'est-elle passee ?"
+        else:
+            ecart = (_jv._jour_iso(auj) - _jv._jour_iso(jour)).days
+            self.note_titre.configure(text="Et hier ?" if ecart == 1 else "Et %s ?" % _jv.jour_court(jour))
+            sous = "Elle n'a pas encore de note."
+        if reste:
+            sous += " Encore %d journee%s apres celle-ci." % (reste, "s" if reste > 1 else "")
+        self.note_sous.configure(text=sous)
+        if jour == auj:
+            self.note_btn_passer.pack_forget()
+        else:
+            self.note_btn_passer.pack(side="right")
+        self._note_peindre()
+
+    def _note_peindre(self):
+        """Le chiffre, son mot, les dix cases et le bouton, d'apres NOTER["note"]."""
+        n = NOTER.get("note")
+        c = self.note_toile
+        c.delete("all")
+        w = self._note_largeur() - 1
+        h = int(c["height"]) - 1
+        ecart = self.px(4)
+        case = (w - 9 * ecart) / 10.0
+        for i in range(10):
+            x = i * (case + ecart)
+            allumee = n is not None and i < n
+            couleur = "#%02X%02X%02X" % NOTER_HUMEURS[i][0]
+            self._arrondi(c, x, 0, x + case, h, self.px(5), fill=couleur if allumee else ENCRE,
+                          outline="" if allumee else FIL)
+            c.create_text(x + case / 2, h / 2, text=str(i + 1), fill=NUIT if allumee else BRUME,
+                          font=(self.f_mono, 8, "bold" if allumee else "normal"))
+        if n is None:
+            self.note_chiffre.configure(text="?", fg=BRUME)
+            self.note_mot.configure(text="")
+            self.note_btn.configure(state="disabled", bg=ENCRE, activebackground=ENCRE, fg=BRUME,
+                                    disabledforeground=BRUME)
+        else:
+            vive = "#%02X%02X%02X" % NOTER_HUMEURS[n - 1][0]
+            self.note_chiffre.configure(text=str(n), fg=vive)
+            self.note_mot.configure(text=NOTER_HUMEURS[n - 1][1], fg=vive)
+            self.note_btn.configure(state="normal" if not self._note_envoi else "disabled", bg=self.accent,
+                                    activebackground=self.accent, fg=NUIT, activeforeground=NUIT)
+
+    def note_choisir(self, n):
+        """Une note sur le curseur : la fenetre, et le :3 du panneau, la suivent."""
+        n = max(1, min(10, int(n)))
+        if n == NOTER.get("note") or self._note_envoi:
+            return
+        NOTER.update(avant=NOTER.get("note"), note=n, change=time.time())
+        self._note_peindre()
+
+    def _note_largeur(self):
+        """La largeur vraie de la toile des cases (celle demandee tant qu'elle n'est pas posee)."""
+        c = self.note_toile
+        return c.winfo_width() if c.winfo_width() > 1 else max(self.px(100), int(c["width"]))
+
+    def _note_clic(self, e):
+        w = self._note_largeur()
+        self.note_choisir(int(max(0, min(w - 1, e.x)) * 10 // w) + 1)
+
+    def _note_touche(self, e):
+        if e.keysym in ("Return", "KP_Enter"):
+            return self.note_valider()
+        if e.keysym == "Escape":
+            return self.note_plus_tard()
+        if e.keysym in ("Left", "Right"):
+            n = NOTER.get("note") or 5
+            return self.note_choisir(n + (1 if e.keysym == "Right" else -1))
+        if e.char and e.char.isdigit():
+            return self.note_choisir(int(e.char) or 10)
+
+    def note_valider(self):
+        """« Noter » : la note part en fond ; la fenetre attend la reponse."""
+        n, jour = NOTER.get("note"), NOTER.get("jour")
+        if n is None or jour is None or self._note_envoi:
+            return
+        self._note_envoi = True
+        self.note_etat.configure(text="Envoi...", fg=BRUME)
+        self._note_peindre()
+
+        boite = {}
+
+        def travail():
+            try:
+                boite["r"] = (envoyer_note(self.cfg, jour, n), None)
+            except Exception as e:
+                boite["r"] = (None, e)
+
+        def relever():                                  # Tk ne se touche que depuis son fil
+            if "r" not in boite:
+                return self.root.after(100, relever)
+            self._note_envoyee(jour, n, *boite["r"])
+        threading.Thread(target=travail, daemon=True).start()
+        self.root.after(100, relever)
+
+    def _note_envoyee(self, jour, n, texte, erreur):
+        self._note_envoi = False
+        f = getattr(self, "fen_note", None)
+        if f is None or not f.winfo_exists():
+            return
+        if erreur is not None:
+            detail = _detail_http(erreur) if isinstance(erreur, urllib.error.HTTPError) else ""
+            self.note_etat.configure(text="Pas envoyee (%s). Reessaie." % (detail or _cause_courte(erreur)),
+                                     fg=ALERTE)
+            return self._note_peindre()
+        NOTER["merci"] = {"t": time.time(), "note": n}
+        suivants = journees_a_proposer()
+        if suivants:
+            self.note_etat.configure(text=texte, fg=VIF)
+            NOTER.update(jour=suivants[0], note=None, avant=None, change=0.0)
+            self._note_montrer()
+        else:
+            self.note_etat.configure(text=texte + " Tout est note.", fg=VIF)
+            self._note_peindre()
+            f.after(1400, self.note_fermer)
+
+    def note_plus_tard(self):
+        NOTER["plus_tard"] = time.time() + NOTER_PLUS_TARD_S
+        self.note_fermer()
+
+    def note_passer(self):
+        """« Je ne sais plus » : ce jour-la ne revient pas ce soir ; la suivante."""
+        NOTER["passes"][NOTER.get("jour")] = time.time()
+        suivants = journees_a_proposer()
+        if not suivants:
+            return self.note_fermer()
+        NOTER.update(jour=suivants[0], note=None, avant=None, change=0.0)
+        self._note_montrer()
+
+    def note_fermer(self):
+        NOTER["ouverte"] = False
+        f = getattr(self, "fen_note", None)
+        self.fen_note = None
+        if f is not None and f.winfo_exists():
+            f.destroy()
+
+    def noter_maintenant(self):
+        """Le bouton de la page : la fenetre tout de suite, a toute heure."""
+        if not _cle_presente(self.cfg):
+            texte = "Renseigne d'abord l'adresse du site et la cle."
+        elif self.ouvrir_note_du_soir():
+            texte = ""
+        elif not PONT.get("a_noter"):
+            texte = "BrainDebugger n'a pas encore dit quelles journees noter : reessaie dans quelques minutes."
+        else:
+            texte = "Toutes tes journees sont notees."
+        self.txt_note_soir.configure(text=texte)
+
+    def regler_note_du_soir(self):
+        self.cfg["noter_soir"] = bool(self.var_noter_soir.get())
+        sauver_config(self.cfg)
 
     # ------------------------------------------------------------------
     #  Pied

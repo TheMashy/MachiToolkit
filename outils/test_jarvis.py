@@ -3580,6 +3580,164 @@ class DansMachiTool(unittest.TestCase):
         self.assertEqual(m.PANNEAU["cycle"]["actuel"], "heure", "saut coupe : le cycle suit son cours")
         self.assertIsNone(m.PANNEAU["musique_saut"])
 
+    def _note_du_soir_propre(self):
+        """NOTER et le releve des journees a noter, remis comme avant a la fin du test."""
+        m = self.m
+        sauve_noter = dict(m.NOTER, passes=dict(m.NOTER["passes"]))
+        avait, sauve_a_noter = "a_noter" in m.PONT, m.PONT.get("a_noter")
+        sauve_jeu = m.PANNEAU.get("jeu_vu")
+
+        def remettre():
+            m.NOTER.clear()
+            m.NOTER.update(sauve_noter)
+            if avait:
+                m.PONT["a_noter"] = sauve_a_noter
+            else:
+                m.PONT.pop("a_noter", None)
+            m.PANNEAU["jeu_vu"] = sauve_jeu
+        self.addCleanup(remettre)
+        m.NOTER.update(ouverte=False, jour=None, note=None, avant=None, plus_tard=0.0, passes={}, merci=None)
+        m.PANNEAU["jeu_vu"] = None
+
+    def test_la_note_du_soir_s_ouvre_au_bon_moment(self):
+        # « rajouter une interface de note sur machitool directement, a partir de la soiree (23h) lorsque le
+        # bureau est ouvert (ou l'exploreur window ou internet) (donc pas en jeu ou lors d'une video youtube) »
+        m = self.m
+        self._note_du_soir_propre()
+        g = m.genre_du_premier_plan
+        self.assertEqual(g("explorer.exe", "", "Progman"), "bureau")
+        self.assertEqual(g("", "", "Shell_TrayWnd"), "bureau")
+        self.assertEqual(g("explorer.exe", "Telechargements", "CabinetWClass"), "explorateur")
+        self.assertEqual(g("chrome.exe", "Une recette - Google Chrome"), "navigateur")
+        self.assertEqual(g("msedge.exe", "Une video - YouTube - Microsoft Edge"), "video")
+        self.assertEqual(g("firefox.exe", "Netflix"), "video")
+        self.assertEqual(g("Code.exe", "machi_tool.py"), "autre")
+        self.assertEqual(g("eldenring.exe", ""), "autre")
+        # les journees : aujourd'hui (la journee vecue) d'abord, puis en remontant
+        soir = time.mktime((2026, 12, 5, 23, 30, 0, 0, 0, -1))
+        m.recevoir_a_noter({"jours": ["2026-12-01", "2026-12-03", "2026-12-02"], "aujourdhui": "2026-12-05",
+                            "aujourdhui_notee": False}, soir)
+        self.assertEqual(m.journees_a_proposer(soir), ["2026-12-05", "2026-12-03", "2026-12-02", "2026-12-01"])
+        m.NOTER["passes"]["2026-12-02"] = soir
+        self.assertEqual(m.journees_a_proposer(soir + 60), ["2026-12-05", "2026-12-03", "2026-12-01"],
+                         "« je ne sais plus » : pas ce soir")
+        self.assertEqual(m.journees_a_proposer(soir + 7 * 3600), [], "un releve trop vieux : on ne sait plus")
+        m.PONT["a_noter"]["recu"] = soir + 86400
+        self.assertIn("2026-12-02", m.journees_a_proposer(soir + 86400), "le lendemain, si")
+        # quand l'ouvrir
+        cfg = {"pont_site": "https://exemple.invalid", "pont_cle": "cle"}
+        bureau = lambda: ("bureau", False)
+        ici = lambda: 5.0
+
+        def ouvre(t, cfg_en_plus=None, premier_plan=bureau, inactivite=ici):
+            m.PONT["a_noter"]["recu"] = t                   # un releve frais : seule l'heure compte
+            return m.note_du_soir_a_ouvrir(dict(cfg, **(cfg_en_plus or {})), t, premier_plan, inactivite)
+        self.assertTrue(ouvre(soir))
+        self.assertTrue(ouvre(soir, premier_plan=lambda: ("explorateur", False)))
+        self.assertTrue(ouvre(soir, premier_plan=lambda: ("navigateur", False)))
+        self.assertFalse(ouvre(soir, premier_plan=lambda: ("video", False)), "pas devant une video")
+        self.assertFalse(ouvre(soir, premier_plan=lambda: ("autre", False)), "pas en jeu, pas dans une autre appli")
+        self.assertFalse(ouvre(soir, premier_plan=lambda: ("navigateur", True)), "pas en plein ecran")
+        self.assertFalse(ouvre(soir, inactivite=lambda: 600.0), "personne au clavier : elle attend")
+        self.assertFalse(ouvre(time.mktime((2026, 12, 5, 22, 30, 0, 0, 0, -1))), "pas avant 23 h")
+        self.assertTrue(ouvre(time.mktime((2026, 12, 6, 1, 30, 0, 0, 0, -1))), "la nuit encore")
+        self.assertFalse(ouvre(time.mktime((2026, 12, 6, 6, 0, 0, 0, 0, -1))), "plus au matin")
+        self.assertTrue(ouvre(time.mktime((2026, 12, 5, 21, 30, 0, 0, 0, -1)), {"noter_heure": 21}))
+        self.assertFalse(ouvre(soir, {"noter_soir": False}), "la case coupee")
+        self.assertFalse(m.note_du_soir_a_ouvrir({}, soir, bureau, ici), "sans BrainDebugger, rien a noter")
+        m.PANNEAU["jeu_vu"] = soir - 30
+        self.assertFalse(ouvre(soir), "un jeu a l'instant : pas encore")
+        m.PANNEAU["jeu_vu"] = None
+        m.NOTER["plus_tard"] = soir + 1800
+        self.assertFalse(ouvre(soir), "« plus tard »")
+        self.assertTrue(ouvre(soir + 1801))
+        m.NOTER["plus_tard"] = 0.0
+        m.recevoir_a_noter({"jours": [], "aujourdhui": "2026-12-05", "aujourdhui_notee": True}, soir)
+        self.assertFalse(ouvre(soir), "tout est note")
+        lus = []
+        m.note_du_soir_a_ouvrir(cfg, soir, lambda: lus.append(1) or ("bureau", False), ici)
+        self.assertEqual(lus, [], "Windows n'est interroge qu'en dernier")
+        self.assertIn("noter_soir", m.CONFIG_DEFAUT)
+        self.assertEqual(m.CONFIG_DEFAUT["noter_heure"], 23)
+
+    def test_la_note_part_a_braindebugger(self):
+        # la note part par POST /api/machitool/noter ; un BrainDebugger d'avant (404) : par Jarvis
+        import io
+        import urllib.error
+        m = self.m
+        self._note_du_soir_propre()
+        t = time.time()
+        m.recevoir_a_noter({"jours": ["2026-12-03"], "aujourdhui": "2026-12-05", "aujourdhui_notee": False}, t)
+        appels = []
+
+        def site(chemin, charge, cfg, delai, sur_debut=None):
+            appels.append((chemin, charge))
+            return {"ok": True, "texte": "La journee est notee 7/10.",
+                    "a_noter": {"jours": ["2026-12-03"], "aujourdhui": "2026-12-05", "aujourdhui_notee": True}}
+        avant = m._requete_bd
+        self.addCleanup(setattr, m, "_requete_bd", avant)
+        m._requete_bd = site
+        self.assertEqual(m.envoyer_note({}, "2026-12-05", 7), "La journee est notee 7/10.")
+        self.assertEqual(appels, [("/api/machitool/noter", {"jour": "2026-12-05", "note": 7})])
+        self.assertEqual(m.journees_a_proposer(), ["2026-12-03"], "la liste suit, sans attendre le releve")
+
+        def ancien(chemin, charge, cfg, delai, sur_debut=None):
+            appels.append((chemin, charge))
+            if chemin == "/api/machitool/noter":
+                raise urllib.error.HTTPError(chemin, 404, "Not Found", {}, io.BytesIO(b"{}"))
+            return {"texte": "C'est note."}
+        m._requete_bd = ancien
+        del appels[:]
+        self.assertIn("7/10", m.envoyer_note({}, "2026-12-03", 7))
+        self.assertEqual(appels[1][0], "/api/machitool/jarvis", "un BrainDebugger d'avant : Jarvis sait noter")
+        self.assertIn("2026-12-03", appels[1][1]["texte"])
+        self.assertIn("7/10", appels[1][1]["texte"])
+        self.assertEqual(m.journees_a_proposer(), [], "notee ici aussi")
+
+        def refuse(chemin, charge, cfg, delai, sur_debut=None):
+            raise urllib.error.HTTPError(chemin, 400, "Bad Request", {}, io.BytesIO(b"{}"))
+        m._requete_bd = refuse
+        with self.assertRaises(urllib.error.HTTPError):
+            m.envoyer_note({}, "2026-12-01", 5)
+
+    @unittest.skipUnless(NUMPY, "numpy absent")
+    def test_le_panneau_reagit_a_la_note_en_direct(self):
+        # « affiche un affichage special sur le panneau LED lorsque cette fenetre pop avec une reaction a la note
+        # en live sur le panneau (petit smiley :3 anime allant de triste a super heureux, 10 animations) »
+        import numpy as np
+        m = self.m
+        self._note_du_soir_propre()
+        t0 = 1_800_000_000.0
+        images = {n: m.image_note(n, t0 + 0.6, "CE SOIR").astype(np.int16) for n in range(1, 11)}
+        for a in range(1, 11):
+            for b in range(a + 1, 11):
+                self.assertGreater(float(np.abs(images[a] - images[b]).mean()), 1.0, "%d et %d se ressemblent" % (a, b))
+            self.assertFalse((m.image_note(a, t0 + 2.3, "CE SOIR") == images[a]).all(), "%d s'anime" % a)
+            allumees = [tuple(images[a][59, 4 + 6 * i]) == m.NOTER_HUMEURS[i][0] for i in range(10)]
+            self.assertEqual(allumees, [i < a for i in range(10)], "dix cases : %d allumees" % a)
+        # de triste (bleu) a super heureux (chaud)
+        bleu = lambda img: float(img[..., 2].sum()) / max(1.0, float(img[..., 0].sum()))
+        self.assertGreater(bleu(images[1]), 1.3)
+        self.assertLess(bleu(images[9]), 0.8)
+        self.assertFalse((m.image_note(None, t0, "CE SOIR") == images[5]).all(), "pas encore de note : « ? »")
+        # le panneau : la note du soir passe devant tout, et suit le curseur (en fondu)
+        cfg = {"panneau_suit_eclat": False, "panneau_rdv": False, "panneau_maj": False, "panneau_claude": False,
+               "panneau_discord": False, "panneau_ecrans": False}
+        self.assertIsNone(m.image_note_du_panneau(t0))
+        m.NOTER.update(ouverte=True, jour="2026-12-05", note=8, avant=3, change=t0)
+        a = m.image_du_panneau(cfg, "horloge", t0 + 1.0)
+        self.assertTrue((a == m.image_note_du_panneau(t0 + 1.0)).all(), "la note du soir devant l'horloge")
+        self.assertFalse((a == m.image_panneau("horloge", t0 + 1.0)).all())
+        fondu = m.image_note_du_panneau(t0 + 0.1)
+        self.assertFalse((fondu == m.image_note(8, t0 + 0.1, "")).all(), "de 3 a 8 : un fondu, pas un saut")
+        self.assertEqual(m.etiquette_du_jour("2026-12-05", "2026-12-05"), "CE SOIR")
+        self.assertEqual(m.etiquette_du_jour("2026-12-04", "2026-12-05"), "HIER")
+        self.assertEqual(m.etiquette_du_jour("2026-12-01", "2026-12-05"), "MAR 1/12")
+        # fermee : « MERCI » le temps d'un instant, puis l'horloge revient
+        m.NOTER.update(ouverte=False, merci={"t": t0 + 5, "note": 8})
+        self.assertIsNotNone(m.image_note_du_panneau(t0 + 5.5))
+        self.assertIsNone(m.image_note_du_panneau(t0 + 5 + m.NOTER_MERCI_S + 0.1))
+
     @unittest.skipUnless(NUMPY, "numpy absent")
     def test_l_egaliseur_reste_tant_que_spotify_joue(self):
         # « tu peux faire en sorte de laisser l'egaliseur lorsque Spotify joue, tu peux laisser d'autres choses en

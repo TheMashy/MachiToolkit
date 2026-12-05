@@ -145,6 +145,80 @@ class AL_Ecran(unittest.TestCase):
         p.avancer_graphe()
         self.assertEqual(len(p.graphe.find_withtag("barre")), capacite)
 
+    def test_la_note_du_soir(self):
+        # « une petite fenetre directement sur l'ecran avec un slider de note d'aujourd'hui pour noter
+        # rapidement la journee (si des journees manquent il les propose dans la foulee de jour en jour en
+        # remontant dans le temps jusqu'a ce que toutes les notes manquantes aient ete remplies) »
+        p = self.p
+        sauve = dict(M.NOTER, passes=dict(M.NOTER["passes"]))
+        self.addCleanup(lambda: (M.NOTER.clear(), M.NOTER.update(sauve), M.PONT.pop("a_noter", None)))
+        M.NOTER.update(ouverte=False, plus_tard=0.0, passes={}, merci=None)
+        M.recevoir_a_noter({"jours": ["2026-12-03", "2026-12-01"], "aujourdhui": "2026-12-05",
+                            "aujourdhui_notee": False})
+        envoyees = []
+
+        def envoyer(cfg, jour, note):
+            envoyees.append((jour, note))
+            M.oter_des_a_noter(jour)
+            return "Notee %d/10." % note
+        avant = M.envoyer_note
+        M.envoyer_note = envoyer
+        self.addCleanup(setattr, M, "envoyer_note", avant)
+        touche = lambda nom, car="": p._note_touche(type("E", (), {"keysym": nom, "char": car})())
+
+        def attendre(condition, s=3.0):
+            fin = time.time() + s
+            while time.time() < fin and not condition():
+                p.root.update()
+                time.sleep(0.02)
+
+        self.assertTrue(p.ouvrir_note_du_soir())
+        p.root.update()
+        self.assertTrue(M.NOTER["ouverte"])
+        self.assertEqual(M.NOTER["jour"], "2026-12-05", "aujourd'hui d'abord")
+        self.assertIn("aujourd'hui", p.note_titre["text"])
+        self.assertIn("Encore 2 journees", p.note_sous["text"])
+        self.assertEqual(str(p.note_btn["state"]), "disabled", "pas de note : rien a envoyer")
+        # un chiffre au clavier, puis un clic sur la troisieme case : la fenetre et le :3 du panneau suivent
+        touche("8", "8")
+        self.assertEqual((M.NOTER["note"], p.note_chiffre["text"], p.note_mot["text"]), (8, "8", "Tres bien"))
+        p._note_clic(type("E", (), {"x": int(p._note_largeur() * 0.25)})())
+        self.assertEqual(M.NOTER["note"], 3)
+        self.assertEqual(M.NOTER["avant"], 8, "le panneau fond de l'une a l'autre")
+        self.assertIsNotNone(M.image_note_du_panneau(time.time()))
+        touche("Right")
+        self.assertEqual(M.NOTER["note"], 4)
+        touche("0", "0")
+        self.assertEqual(M.NOTER["note"], 10, "0 : dix")
+        # Entree : la note part, et la journee d'avant vient dans la foulee
+        touche("Return")
+        attendre(lambda: M.NOTER["jour"] != "2026-12-05")
+        self.assertEqual(envoyees, [("2026-12-05", 10)])
+        self.assertEqual(M.NOTER["jour"], "2026-12-03", "puis en remontant")
+        self.assertEqual(p.note_titre["text"], "Et jeu. 3 dec. ?")
+        self.assertIsNone(M.NOTER["note"], "le curseur repart a zero")
+        self.assertIn("10/10", p.note_etat["text"])
+        self.assertTrue(p.note_btn_passer.winfo_ismapped(), "une journee passee : « je ne sais plus »")
+        # « je ne sais plus » : la suivante ; la derniere notee, la fenetre se ferme
+        p.note_passer()
+        self.assertEqual(M.NOTER["jour"], "2026-12-01")
+        touche("6", "6")
+        touche("Return")
+        attendre(lambda: not M.NOTER["ouverte"])
+        self.assertEqual(envoyees[-1], ("2026-12-01", 6))
+        self.assertFalse(M.NOTER["ouverte"], "toutes notees : elle s'en va")
+        self.assertIsNone(p.fen_note)
+        self.assertEqual(M.journees_a_proposer(), [], "le 3, passe, ne revient pas ce soir")
+        # « plus tard » : une demi-heure
+        M.recevoir_a_noter({"jours": [], "aujourdhui": "2026-12-06", "aujourdhui_notee": False})
+        self.assertTrue(p.ouvrir_note_du_soir())
+        touche("Escape")
+        self.assertFalse(M.NOTER["ouverte"])
+        self.assertGreater(M.NOTER["plus_tard"], time.time() + 25 * 60)
+        # rien a noter : pas de fenetre
+        M.recevoir_a_noter({"jours": [], "aujourdhui": "2026-12-06", "aujourdhui_notee": True})
+        self.assertFalse(p.ouvrir_note_du_soir())
+
     def test_sans_guirlande_le_panneau_s_anime_quand_meme(self):
         """Machi Tool ouvert, guirlande pas encore connectee : aucune image. Une
         exception ici arreterait l'animation pour de bon (Tk ne rappelle plus)."""
