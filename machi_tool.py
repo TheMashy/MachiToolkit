@@ -33,6 +33,7 @@ import math
 import shutil
 import secrets
 import colorsys
+import hashlib
 import threading
 import traceback
 import subprocess
@@ -48,7 +49,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "1.131.0"
+VERSION = "1.132.0"
 
 NOM_APP = "Machi Tool"          # ce que lit l'utilisateur
 NOM_COURT = "MachiTool"         # dossiers et fichiers, sans espace ni accent
@@ -334,6 +335,8 @@ CONFIG_DEFAUT = {
     # JARVIS plus bas pour ce qui sort (rien avant le mot d'eveil) et ce qui
     # reste (tout, sauf ce qui est pour le compagnon).
     "jarvis_actif": False,
+    # ce qui transcrit : "rapide" ou "precis" (Cohere Transcribe 2, voir MOTEURS), ou "parakeet" (l'ancien)
+    "dictee_moteur": "rapide",
     "jarvis_sensibilite": 0.5,        # 0 strict .. 1 permissif (le mot appris)
     "jarvis_chronos": [],             # minuteurs, alarmes, chronometres en cours (voir restaurer_chronos)
     # Le panneau LED (Machi LED Wall) : Machi Tool le pilote des qu'il est branche
@@ -471,7 +474,8 @@ CONFIG_DEFAUT = {
     "jarvis_code_sel": "",
     "jarvis_code_empreinte": "",               # l'identifiant Windows du micro ; vide = celui de Windows
     "jarvis_voix_kokoro": "jarvis",   # sa voix anglaise, voir VOIX_KOKORO dans jarvis.py
-    "jarvis_voix_fr": "fr_jarvis",    # sa voix francaise : VOIX_KOKORO_FR, ou "piper" (jarvis_voix_modele)
+    # sa voix francaise : VOIX_POCKET_FR (Pocket TTS), VOIX_KOKORO_FR, ou "piper" (jarvis_voix_modele)
+    "jarvis_voix_fr": "gabriel",
     "jarvis_astuce_voix": False,      # il a deja dit comment l'appeler par « Jarvis » tout seul
     "jarvis_lenteur": 0.95,           # > 1 plus pose, < 1 plus vif (Piper et Kokoro)
     "jarvis_appellation": "",         # comment Jarvis vous appelle ; vide = ni Monsieur ni Madame
@@ -520,7 +524,7 @@ CONFIG_DEFAUT = {
     "routines_lumiere": [],
 
     # Mises a jour depuis les publications GitHub du depot.
-    "config_version": 7,              # sert aux migrations, voir charger_config
+    "config_version": 8,              # sert aux migrations, voir charger_config
     "derniere_version": "",           # la version du dernier demarrage : dit au
                                       # retour qu'une mise a jour est passee, et
                                       # qu'il ne s'agissait pas d'un plantage
@@ -785,7 +789,13 @@ def charger_config():
     if enregistre and entier(enregistre.get("config_version", 1), 1) < 7 \
             and cfg.get("panneau_miroir_style") == "image":
         cfg["panneau_miroir_style"] = "couleurs"
-    cfg["config_version"] = 7
+    # Version 8 : « un truc qui repond en francais sans trop d'accent » -- sa voix
+    # francaise passe a Pocket TTS, un vrai lecteur francais. « fr_jarvis » etait
+    # le defaut, ecrit dans chaque fichier : on ne change que lui.
+    if enregistre and entier(enregistre.get("config_version", 1), 1) < 8 \
+            and cfg.get("jarvis_voix_fr") == "fr_jarvis":
+        cfg["jarvis_voix_fr"] = CONFIG_DEFAUT["jarvis_voix_fr"]
+    cfg["config_version"] = 8
     """
     ET ON SE SOUVIENT DE LA VERSION QU'ON ETAIT LA FOIS D'AVANT.
 
@@ -4343,10 +4353,29 @@ def preparer_dictee(ouvrir=None):
         if DICTEE["etat"] in ("preparation", "pret"):
             return DICTEE["etat"]
         DICTEE.update(etat="preparation", progres=0.0, message="")
+    # RIEN N'EST ENCORE LA : autant faire venir tout de suite le moteur choisi
+    # (sauf si Handy a deja l'ancien : il sert a l'instant, l'autre viendra apres)
+    nom = moteur_manquant()
+    if nom and onnx_asr_recent() and moteur_en_service() is None and not dossier_modele_handy():
+        DICTEE["source"] = "telechargement"
+        suivre = threading.Event()
+
+        def recopier():
+            while not suivre.wait(0.3):
+                DICTEE["progres"] = MOTEUR_MAJ["progres"]
+
+        threading.Thread(target=recopier, daemon=True).start()
+        try:
+            ok = preparer_moteur(nom, ouvrir)
+        finally:
+            suivre.set()
+        DICTEE.update(etat="pret" if ok else "erreur", progres=1.0 if ok else DICTEE["progres"],
+                      message="" if ok else MOTEUR_MAJ["message"])
+        return DICTEE["etat"]
     try:
         cible = dossier_dictee()
         os.makedirs(cible, exist_ok=True)
-        if not dossier_complet(cible):
+        if moteur_en_service() is None:
             handy = dossier_modele_handy()
             if handy:
                 DICTEE["source"] = "handy"
@@ -4354,8 +4383,9 @@ def preparer_dictee(ouvrir=None):
             else:
                 DICTEE["source"] = "telechargement"
                 _telecharger_dictee(cible, ouvrir)
-        _ecrire_config_dictee(cible)
-        if not dossier_complet(cible):
+        if dossier_complet(cible):
+            _ecrire_config_dictee(cible)
+        if moteur_en_service() is None:
             raise RuntimeError("modele incomplet")
         DICTEE.update(etat="pret", progres=1.0)
     except Exception as e:
@@ -4366,12 +4396,12 @@ def preparer_dictee(ouvrir=None):
 
 def etat_dictee():
     """Ce que la page doit savoir pour afficher le bon bouton."""
-    if DICTEE["etat"] == "absent" and dossier_complet(dossier_dictee()):
+    if DICTEE["etat"] == "absent" and moteur_en_service() is not None:
         DICTEE["etat"] = "pret"
     return {"moteur": dictee_possible(), "etat": DICTEE["etat"],
             "progres": round(DICTEE["progres"], 3), "source": DICTEE["source"],
             "handy": bool(dossier_modele_handy()), "message": DICTEE["message"],
-            "taille_mo": 456}
+            "taille_mo": taille_moteur_mo()}
 
 
 def son_depuis_wav(octets):
@@ -4388,6 +4418,215 @@ def son_depuis_wav(octets):
     return brut.astype(np.float32) / 32768.0, frequence
 
 
+# ---------------------------------------------------------------------
+#  UN MOTEUR QUI COMPREND MIEUX : COHERE TRANSCRIBE 2.
+#
+#  « Est-ce qu'il y a des meilleurs modeles de reconnaissance vocale ? Il
+#  galere encore a comprendre exactement ma phrase. » MESURE, sur des demandes
+#  faites a Jarvis par cinq voix francaises (phrases justes, le nom mis a part) :
+#
+#                            pres du micro      loin, avec la tele
+#      Parakeet V3 (avant)        61 %                23 %
+#      rapide  (489 Mo)           69 %                43 %
+#      precis  (2,2 Go)           72 %                52 %
+#
+#  Parakeet devine la langue ; celui-ci, on la lui dit. Et on lui souffle les
+#  noms qu'il ne connait pas (voir `Vocabulaire` dans jarvis.py).
+#
+#  PARAKEET RESTE : tant que le nouveau n'est pas arrive en entier, et sur un
+#  PC qui n'a pas la place ou la memoire, c'est lui qui transcrit.
+# ---------------------------------------------------------------------
+
+MOTEURS = {
+    "rapide": {
+        "nom": "Rapide -- 489 Mo, comprend mieux qu'avant, repond aussi vite",
+        "onnx": "istupakov/cohere-transcribe-2.0-nano-onnx",
+        "revision": "973ca64d832712b3f731cf6c3aa6e36235400fe4", "memoire_mo": 1500, "charge_mo": 1000,
+        "fichiers": {
+            "config.json": (503, "eb91ef4310ed2d7d7e3ec712c4c36c8cd5ac4abe832db1d67e0c8b2f3529402e"),
+            "vocab.txt": (207432, "21ab6cd6f8e45f78021764f2e904e66434ff3a82508463a7f0a218eada320899"),
+            "alignment.json": (527544, "af2ca2afb9121c20ec68ab6c82aab44f810937f1923c6a45be3977443e9c12b2"),
+            "decoder-model.int8.onnx": (93081543, "294c0e8cbedd6e4a1dca5b35fb9a01e76ece91e398ca434f2ac2cbeef1a88598"),
+            "encoder-model.int8.onnx": (395566171, "6dbf416a67c1fd426b4b14af46351da7ab04d6068db56160cd56c5e515dd9534"),
+        }},
+    "precis": {
+        "nom": "Precis -- 2,2 Go, le meilleur de loin ou avec du bruit, une seconde de plus",
+        "onnx": "istupakov/cohere-transcribe-2.0-onnx",
+        "revision": "28d8b61704957708101306f367928b2f0ecd1833", "memoire_mo": 3800, "charge_mo": 2900,
+        "fichiers": {
+            "config.json": (503, "3378c72e789c697fc057a0d9934c724bc4819681bbc56cbcc35d1db2e6f453cd"),
+            "vocab.txt": (207432, "21ab6cd6f8e45f78021764f2e904e66434ff3a82508463a7f0a218eada320899"),
+            "alignment.json": (527544, "af2ca2afb9121c20ec68ab6c82aab44f810937f1923c6a45be3977443e9c12b2"),
+            "decoder-model.int8.onnx": (152577009, "e72d026bd1f3d868619a2de92279b66d8807d60fe6011584eb8a5bccc538bd60"),
+            "encoder-model.int8.onnx": (17737651, "768520059e03bbd4c75950c778440355a5e37eaf6a9f16dab47e4c832ca5535f"),
+            "encoder-model.int8.onnx.data": (2025293597,
+                                             "15af5677c1447a66ce5a8a19b036a26141fa0a4dd76ca47bc4e590740e9e990a"),
+        }},
+}
+MOTEUR_ANCIEN = "parakeet"
+MOTEUR_SOURCE = "https://huggingface.co/%s/resolve/%s/%s"
+MOTEUR_MAJ = {"etat": "absent", "progres": 0.0, "message": "", "quoi": None, "prochain": 0.0, "n": 0}
+_MOTEUR_MAJ_VERROU = threading.Lock()
+
+
+def moteur_voulu(cfg=None):
+    v = str((CFG if cfg is None else cfg).get("dictee_moteur") or "rapide")
+    return v if v in MOTEURS or v == MOTEUR_ANCIEN else "rapide"
+
+
+def dossier_moteur(nom):
+    return dossier_dictee() if nom == MOTEUR_ANCIEN else os.path.join(DOSSIER, "dictee", "cohere-2-" + nom)
+
+
+def moteur_present(nom):
+    """Tous ses fichiers, a l'octet pres (Parakeet : ceux de Handy, sans taille connue)."""
+    if nom == MOTEUR_ANCIEN:
+        return dossier_complet(dossier_dictee())
+    d = dossier_moteur(nom)
+    return all(os.path.isfile(os.path.join(d, n)) and os.path.getsize(os.path.join(d, n)) == taille
+               for n, (taille, _) in MOTEURS[nom]["fichiers"].items())
+
+
+def moteur_en_service(cfg=None, libre=None):
+    """Le moteur qui transcrit : celui qu'on a choisi s'il est la et que la
+    memoire suffit, sinon le plus leger de ceux qui sont la. None : aucun."""
+    voulu = moteur_voulu(cfg)
+    ordre = [voulu] + [n for n in ("rapide", MOTEUR_ANCIEN, "precis") if n != voulu]
+    la = [n for n in ordre if n not in _MOTEURS_CASSES and moteur_present(n)]
+    if "precis" in la and not (moteur_vivant() and (_MOTEUR.get("nom") or ("",))[0] == "precis"):
+        libre = memoire_libre_mo() if libre is None else libre
+        if libre is not None and libre < MOTEURS["precis"]["memoire_mo"] and len(la) > 1:
+            la.remove("precis")
+    return la[0] if la else None
+
+
+# les moteurs qui ne se chargent pas sur ce PC (jusqu'au prochain demarrage)
+_MOTEURS_CASSES = set()
+
+
+def _ecarter_moteur(raison):
+    """Ce moteur n'a jamais pu se charger ici : on le met de cote, et le suivant
+    transcrit cette phrase. Faux s'il n'y en a pas d'autre -- mieux vaut alors
+    reessayer celui-la qu'aucun."""
+    nom = (_MOTEUR.get("nom") or ("",))[0]
+    if nom not in MOTEURS or not any(moteur_present(n) for n in list(MOTEURS) + [MOTEUR_ANCIEN]
+                                     if n != nom and n not in _MOTEURS_CASSES):
+        return False
+    print("Dictee : le moteur « %s » ne se charge pas (%s), je reprends un autre" % (nom, str(raison)[:160]))
+    _MOTEURS_CASSES.add(nom)
+    _arreter_moteur()
+    return True
+
+
+def moteur_manquant(cfg=None):
+    """Le moteur choisi, s'il reste a telecharger."""
+    v = moteur_voulu(cfg)
+    return v if v != MOTEUR_ANCIEN and not moteur_present(v) else None
+
+
+def taille_moteur_mo():
+    """Ce qu'il y aurait a telecharger pour dicter, en Mo."""
+    nom = moteur_voulu()
+    if nom == MOTEUR_ANCIEN or not onnx_asr_recent():
+        return 456
+    return int(round(sum(t for t, _ in MOTEURS[nom]["fichiers"].values()) / 1e6))
+
+
+def preparer_moteur(nom, ouvrir=None):
+    """Telecharge ce moteur, une fois, a cote de l'ancien -- qui transcrit en
+    attendant. Chaque fichier est relu en entier (son empreinte) avant de servir."""
+    with _MOTEUR_MAJ_VERROU:
+        m = MOTEURS[nom]
+        if moteur_present(nom):
+            MOTEUR_MAJ.update(etat="pret", progres=1.0, message="", quoi=nom)
+            return True
+        ouvrir = ouvrir or (lambda url: urllib.request.urlopen(url, timeout=60, context=_contexte_ssl()))
+        MOTEUR_MAJ.update(etat="preparation", progres=0.0, message="", quoi=nom)
+        try:
+            d = dossier_moteur(nom)
+            os.makedirs(d, exist_ok=True)
+            total = float(sum(t for t, _ in m["fichiers"].values()))
+            libre = shutil.disk_usage(d).free
+            if libre < total * 1.1:
+                raise RuntimeError("pas assez de place sur le disque (%.1f Go libres, il en faut %.1f)"
+                                   % (libre / 1e9, total * 1.1 / 1e9))
+            fait = 0
+            for fichier, (taille, empreinte) in m["fichiers"].items():
+                dst = os.path.join(d, fichier)
+                part = (fait / total, (fait + taille) / total)
+                fait += taille
+                if os.path.isfile(dst) and os.path.getsize(dst) == taille:
+                    continue
+                _telecharger(MOTEUR_SOURCE % (m["onnx"], m["revision"], fichier), dst, ouvrir, part, MOTEUR_MAJ)
+                h = hashlib.sha256()
+                with open(dst, "rb") as f:
+                    for bout in iter(lambda: f.read(1 << 20), b""):
+                        h.update(bout)
+                if h.hexdigest() != empreinte:
+                    os.remove(dst)
+                    raise RuntimeError("%s : pas le fichier attendu" % fichier)
+            MOTEUR_MAJ.update(etat="pret", progres=1.0, message="", n=0, prochain=0.0)
+            DICTEE.update(etat="pret", progres=1.0, message="")
+            print("Dictee : nouveau moteur pret (%s)" % nom)
+            return True
+        except Exception as e:
+            n = MOTEUR_MAJ["n"] = MOTEUR_MAJ["n"] + 1
+            MOTEUR_MAJ.update(etat="erreur", message=str(e)[:200],
+                              prochain=time.time() + DICTEE_RELANCES_S[min(n - 1, len(DICTEE_RELANCES_S) - 1)])
+            print("Dictee : nouveau moteur non telecharge (%s)" % e)
+            return False
+
+
+def texte_moteur(cfg):
+    """Ou en est ce qui transcrit, pour le panneau."""
+    manque, sert = moteur_manquant(cfg), moteur_en_service(cfg)
+    court = {"rapide": "le rapide", "precis": "le precis", MOTEUR_ANCIEN: "l'ancien (Parakeet)"}
+    if manque and not onnx_asr_recent():
+        return "Ce moteur demande onnx-asr 0.14 (pip install -U onnx-asr)."
+    if manque and MOTEUR_MAJ["etat"] == "preparation" and MOTEUR_MAJ["quoi"] == manque:
+        fin = " ; %s transcrit en attendant." % court[sert] if sert else "."
+        return "Telechargement : %d %%%s" % (MOTEUR_MAJ["progres"] * 100, fin)
+    if manque and MOTEUR_MAJ["etat"] == "erreur":
+        return "Pas encore venu (%s) ; il reessaiera seul." % (MOTEUR_MAJ["message"] or "raison inconnue")
+    if manque:
+        return "Il se telecharge quand Jarvis ecoute (%d Mo, une fois)." % taille_moteur_mo()
+    if sert and sert != moteur_voulu(cfg):
+        return "Pour l'instant %s transcrit : %s." % (court[sert], "celui-la ne se charge pas sur ce PC"
+                                                      if moteur_voulu(cfg) in _MOTEURS_CASSES
+                                                      else "pas assez de memoire libre pour celui-la")
+    return "En place." if sert else ""
+
+
+def mettre_a_jour_moteur(cfg, maintenant=None, lancer=None):
+    """A chaque tour de veille, Jarvis a l'ecoute : le moteur choisi manque, on
+    le fait venir en fond. Un echec se retente, de moins en moins souvent."""
+    t = time.time() if maintenant is None else maintenant
+    nom = moteur_manquant(cfg)
+    if nom is None or not dictee_possible() or not onnx_asr_recent():
+        return False
+    if MOTEUR_MAJ["etat"] == "preparation" or (MOTEUR_MAJ["etat"] == "erreur" and MOTEUR_MAJ["quoi"] == nom
+                                               and t < MOTEUR_MAJ["prochain"]):
+        return False
+    MOTEUR_MAJ.update(etat="preparation", progres=0.0, quoi=nom)
+    (lancer or (lambda f: threading.Thread(target=f, daemon=True).start()))(lambda: preparer_moteur(nom))
+    return True
+
+
+def onnx_asr_recent():
+    """Cohere Transcribe 2 n'est lu que par onnx-asr 0.14 et plus. L'exe l'a
+    (requirements.txt l'exige) ; en script, on regarde si son fichier est la --
+    sans rien importer : voir dictee_possible."""
+    if FIGE:
+        return True
+    try:
+        from importlib.util import find_spec
+        spec = find_spec("onnx_asr")
+        return bool(spec and spec.origin and os.path.isfile(
+            os.path.join(os.path.dirname(spec.origin), "models", "cohere.py")))
+    except Exception:
+        return False
+
+
 def _options_onnx():
     """La moitie des coeurs, et pas d'arene memoire gardee apres usage.
 
@@ -4402,8 +4641,14 @@ def _options_onnx():
     return o
 
 
-def _charger_modele_dictee():
+def _charger_modele_dictee(moteur=MOTEUR_ANCIEN):
     import onnx_asr
+    if moteur in MOTEURS:
+        modele = onnx_asr.load_model(MOTEURS[moteur]["onnx"], dossier_moteur(moteur), quantization="int8",
+                                     sess_options=_options_onnx(), providers=["CPUExecutionProvider"])
+        if not _jv.poser_vocabulaire(modele, _jv.Vocabulaire(_jv.VOCABULAIRE)):
+            print("Dictee : vocabulaire impossible a poser, il transcrit sans")
+        return modele
     return onnx_asr.load_model(DICTEE_NOM, dossier_dictee(), quantization="int8",
                                sess_options=_options_onnx())
 
@@ -4438,7 +4683,7 @@ DICTEE_REPONSE_PAR_S = 1.0
 # la porteuse (voir jarvis.reconnaitre) ne part qu'avec un son court : une
 # fenetre de suite (quelques secondes d'attente, puis un mot), pas un monologue
 DICTEE_ANCRE_MAX_S = 15.0
-_MOTEUR ={"proc": None, "sock": None, "vu": 0.0, "charge": False}
+_MOTEUR = {"proc": None, "sock": None, "vu": 0.0, "charge": False, "nom": None}
 
 
 class DicteeImpossible(RuntimeError):
@@ -4478,10 +4723,16 @@ def _recevoir_trame(s, plafond=DICTEE_MAX_OCTETS + 4096):
     return exactement(n)
 
 
-def _commande_moteur(port, secret):
+def langue_dictee(cfg=None):
+    """La langue dite au moteur : le francais ; « auto » s'il doit la deviner
+    (Jarvis en anglais : on lui parle dans les deux)."""
+    return "auto" if langue_jarvis(CFG if cfg is None else cfg) == "en" else "fr"
+
+
+def _commande_moteur(port, secret, moteur=()):
     if FIGE:
-        return [sys.executable, DICTEE_ENFANT_ARG, str(port), secret]
-    return [sys.executable, os.path.abspath(__file__), DICTEE_ENFANT_ARG, str(port), secret]
+        return [sys.executable, DICTEE_ENFANT_ARG, str(port), secret] + list(moteur)
+    return [sys.executable, os.path.abspath(__file__), DICTEE_ENFANT_ARG, str(port), secret] + list(moteur)
 
 
 def _arreter_moteur(attente=3):
@@ -4516,7 +4767,9 @@ atexit.register(_arreter_moteur)
 def _moteur_vivant():
     """La connexion au moteur, en le lancant s'il le faut."""
     proc = _MOTEUR["proc"]
-    if proc is not None and proc.poll() is None and _MOTEUR["sock"] is not None:
+    nom, langue = moteur_en_service() or MOTEUR_ANCIEN, langue_dictee()
+    if (proc is not None and proc.poll() is None and _MOTEUR["sock"] is not None
+            and _MOTEUR.get("nom") in (None, (nom, langue))):
         return _MOTEUR["sock"]
     _arreter_moteur()
     libre = memoire_libre_mo()
@@ -4537,7 +4790,8 @@ def _moteur_vivant():
                                    | getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0))
         # Ses erreurs, et la pile d'un plantage natif, vont au meme journal.
         sortie = _JOURNAL if _JOURNAL is not None else None
-        proc = subprocess.Popen(_commande_moteur(srv.getsockname()[1], secret),
+        suite = () if nom == MOTEUR_ANCIEN else ((nom, langue),)
+        proc = subprocess.Popen(_commande_moteur(srv.getsockname()[1], secret, *suite),
                                 stdin=subprocess.DEVNULL, stdout=sortie, stderr=sortie, **kw)
         try:
             sock, _ = srv.accept()
@@ -4555,7 +4809,7 @@ def _moteur_vivant():
             raise DicteeImpossible("le moteur de dictee n'a pas repondu comme prevu")
     finally:
         srv.close()
-    _MOTEUR.update(proc=proc, sock=sock, vu=time.time(), charge=False)
+    _MOTEUR.update(proc=proc, sock=sock, vu=time.time(), charge=False, nom=(nom, langue))
     return sock
 
 
@@ -4635,12 +4889,15 @@ def transcrire(octets, porteuse=None):
             trame = json.dumps({"wav": base64.b64encode(octets).decode("ascii"),
                                 "porteuse": base64.b64encode(porteuse).decode("ascii")}).encode("ascii")
     with _DICTEE_VERROU:
-        for essai in (0, 1):
+        for essai in (0, 1, 2):
             sock = _moteur_vivant()
+            neuf = not _MOTEUR.get("charge")
             try:
                 sock.settimeout(_delai_reponse(n / float(frequence)))
                 _envoyer_trame(sock, trame)
                 reponse = json.loads(_recevoir_trame(sock).decode("utf-8"))
+                if neuf and "erreur" in reponse and _ecarter_moteur(reponse["erreur"]):
+                    continue                     # celui-la ne se charge pas ici : le suivant
                 break
             except (OSError, ConnectionError, ValueError) as e:
                 proc = _MOTEUR["proc"]
@@ -4656,6 +4913,8 @@ def transcrire(octets, porteuse=None):
                 memoire_ok = libre is None or libre >= DICTEE_MEMOIRE_MIN_MO
                 if essai == 0 and code is not None and memoire_ok:
                     print("Dictee : le moteur est tombe en pleine phrase (code %s), je le relance" % code)
+                    continue
+                if essai == 1 and code is not None and neuf and _ecarter_moteur("tombe deux fois, code %s" % code):
                     continue
                 conseil = (" — il ne restait que %d Mo de memoire libre" % libre
                            if libre is not None and libre < 3 * DICTEE_MEMOIRE_MIN_MO else "")
@@ -4673,7 +4932,7 @@ def transcrire(octets, porteuse=None):
     return str(reponse.get("texte") or "").strip()
 
 
-def moteur_dictee_enfant(port, secret, charger=None):
+def moteur_dictee_enfant(port, secret, charger=None, moteur=MOTEUR_ANCIEN, langue="fr"):
     """Ce que fait le processus du moteur : attendre un son, rendre un texte.
 
     Il s'en va de lui-meme quand Machi Tool ferme la connexion, disparait, ou
@@ -4697,7 +4956,7 @@ def moteur_dictee_enfant(port, secret, charger=None):
                 break
             try:
                 if modele is None:
-                    modele = (charger or _charger_modele_dictee)()
+                    modele = charger() if charger else _charger_modele_dictee(moteur)
                 porteuse = None
                 if not wav.startswith(b"RIFF"):
                     # une reponse courte de Jarvis : le son, et sa porteuse
@@ -4708,7 +4967,11 @@ def moteur_dictee_enfant(port, secret, charger=None):
                 son, frequence = son_depuis_wav(wav)
                 if porteuse is not None and f_p != frequence:
                     porteuse = None
-                reponse = {"texte": _jv.reconnaitre(modele, son, frequence, porteuse)}
+                if moteur in MOTEURS:
+                    reponse = {"texte": _jv.reconnaitre_langue(modele, son, frequence,
+                                                               None if langue == "auto" else langue)}
+                else:
+                    reponse = {"texte": _jv.reconnaitre(modele, son, frequence, porteuse)}
             except Exception as e:
                 reponse = {"erreur": "%s : %s" % (type(e).__name__, str(e)[:200])}
             wav = None
@@ -5491,22 +5754,87 @@ def fils_kokoro():
 
 
 def voix_fr_choisie(cfg):
-    """Sa voix francaise : une voix Kokoro (VOIX_KOKORO_FR), ou « piper » --
-    alors c'est `jarvis_voix_modele`, une voix Piper ou celle de Windows."""
-    v = str(cfg.get("jarvis_voix_fr") or _jv.KOKORO_FR_DEFAUT)
-    return v if v == "piper" or v in _jv.VOIX_KOKORO_FR else _jv.KOKORO_FR_DEFAUT
+    """Sa voix francaise : une voix Pocket TTS (VOIX_POCKET_FR), une voix Kokoro
+    (VOIX_KOKORO_FR), ou « piper » -- alors c'est `jarvis_voix_modele`, une
+    voix Piper ou celle de Windows."""
+    v = str(cfg.get("jarvis_voix_fr") or _jv.POCKET_DEFAUT)
+    return v if v == "piper" or v in _jv.VOIX_KOKORO_FR or v in _jv.VOIX_POCKET_FR else _jv.POCKET_DEFAUT
 
 
 def kokoro_voulu(cfg):
     """Kokoro sert-il ? Pour parler anglais, ou pour sa voix francaise."""
-    return langue_jarvis(cfg) == "en" or voix_fr_choisie(cfg) != "piper"
+    return langue_jarvis(cfg) == "en" or voix_fr_choisie(cfg) in _jv.VOIX_KOKORO_FR
+
+
+# ---------- sa voix francaise : Pocket TTS ----------
+
+POCKET = {"etat": "absent", "progres": 0.0, "message": ""}
+_POCKET_VERROU = threading.Lock()
+
+
+def dossier_pocket():
+    return os.path.join(dossier_jarvis(), "pocket")
+
+
+def pocket_present():
+    """Les cinq fichiers, a l'octet pres."""
+    d = dossier_pocket()
+    return all(os.path.isfile(os.path.join(d, n)) and os.path.getsize(os.path.join(d, n)) == taille
+               for n, (taille, _) in _jv.POCKET_FICHIERS.items())
+
+
+def pocket_voulu(cfg):
+    return voix_fr_choisie(cfg) in _jv.VOIX_POCKET_FR
+
+
+def pocket_pret(cfg):
+    """De quoi charger sa voix francaise par Pocket TTS, ou None."""
+    voix = _jv.chemin_voix_pocket()
+    if not pocket_voulu(cfg) or not voix or not pocket_present():
+        return None
+    return {"cle": "fr", "moteur": "pocket", "langue": "fr", "modele": dossier_pocket(),
+            "voix_fichier": voix, "voix": voix_fr_choisie(cfg), "fils": max(2, min(4, fils_kokoro()))}
+
+
+def preparer_pocket(cfg, ouvrir=None):
+    """Les cinq fichiers (117 Mo), une fois, depuis Hugging Face. Chacun est
+    relu en entier (son empreinte) avant de servir."""
+    with _POCKET_VERROU:
+        if pocket_present():
+            POCKET.update(etat="pret", progres=1.0, message="")
+            return True
+        ouvrir = ouvrir or (lambda url: urllib.request.urlopen(url, timeout=60, context=_contexte_ssl()))
+        POCKET.update(etat="preparation", progres=0.0, message="")
+        try:
+            os.makedirs(dossier_pocket(), exist_ok=True)
+            total, fait = float(sum(t for t, _ in _jv.POCKET_FICHIERS.values())), 0
+            for nom, (taille, empreinte) in _jv.POCKET_FICHIERS.items():
+                dst = os.path.join(dossier_pocket(), nom)
+                part = (fait / total, (fait + taille) / total)
+                fait += taille
+                if os.path.isfile(dst) and os.path.getsize(dst) == taille:
+                    continue
+                _telecharger(_jv.POCKET_SOURCE % _jv.POCKET_REVISION + nom, dst, ouvrir, part, POCKET)
+                h = hashlib.sha256()
+                with open(dst, "rb") as f:
+                    for bout in iter(lambda: f.read(1 << 20), b""):
+                        h.update(bout)
+                if h.hexdigest() != empreinte:
+                    os.remove(dst)
+                    raise RuntimeError("%s : pas le fichier attendu" % nom)
+            POCKET.update(etat="pret", progres=1.0, message="")
+            return True
+        except Exception as e:
+            POCKET.update(etat="erreur", message="Pocket TTS non telecharge : %s" % str(e)[:120])
+            print("Jarvis : voix Pocket TTS indisponible (%s)" % e)
+            return False
 
 
 def kokoro_fr_pret(cfg):
     """De quoi charger sa voix francaise par Kokoro, ou None (pas choisie, ou
     pas encore la : Piper parle en attendant)."""
     v = voix_fr_choisie(cfg)
-    if v == "piper" or not kokoro_present() or not os.path.isfile(bibli_espeak()):
+    if v not in _jv.VOIX_KOKORO_FR or not kokoro_present() or not os.path.isfile(bibli_espeak()):
         return None
     return {"cle": "fr", "moteur": "kokoro", "langue": "fr", "bibliotheque": bibli_espeak(),
             "donnees": os.path.join(dossier_piper(), "piper"), "espeak": _jv.KOKORO_ESPEAK_FR,
@@ -5555,13 +5883,13 @@ def preparer_kokoro(cfg, ouvrir=None):
 
 def charges_voix(cfg):
     """Ce que porte le processus de la voix : l'anglais de Jarvis (Kokoro) et
-    son francais -- celui du mode psy aussi -- par Kokoro s'il est choisi et
-    la, sinon par Piper. Chacun s'il est la."""
+    son francais -- celui du mode psy aussi -- par Pocket TTS ou Kokoro s'il est
+    choisi et la, sinon par Piper. Chacun s'il est la."""
     out = []
     k = kokoro_pret(cfg)
     if k:
         out.append(k)
-    f = kokoro_fr_pret(cfg)
+    f = pocket_pret(cfg) or kokoro_fr_pret(cfg)
     if f:
         out.append(f)
     else:
@@ -6782,6 +7110,9 @@ def veiller_sur_jarvis(cfg):
                     and not kokoro_present()):
                 KOKORO["etat"] = "preparation"
                 threading.Thread(target=preparer_kokoro, args=(cfg,), daemon=True).start()
+            if veut_voix and pocket_voulu(cfg) and POCKET["etat"] == "absent" and not pocket_present():
+                POCKET["etat"] = "preparation"
+                threading.Thread(target=preparer_pocket, args=(cfg,), daemon=True).start()
             charges = charges_voix(cfg) if veut_voix else []
             if charges and time.time() >= _VOIX_ENFANT["prochain"] and (
                     _VOIX_ENFANT["proc"] is None or _VOIX_ENFANT["proc"].poll() is not None
@@ -6965,7 +7296,8 @@ def etat_de_la_transcription(langue):
 def veiller_sur_la_transcription(cfg):
     """A chaque tour de veille, l'oreille ouverte : un modele rate se retente,
     le moteur se precharge ou s'entretient, la porteuse se demande."""
-    for f in (relancer_dictee_si_ratee, lambda: entretenir_dictee(cfg), demander_porteuse):
+    for f in (relancer_dictee_si_ratee, lambda: mettre_a_jour_moteur(cfg), lambda: entretenir_dictee(cfg),
+              demander_porteuse):
         try:
             f()
         except Exception as e:
@@ -7787,6 +8119,22 @@ def retirer_nom_ecorche(texte, noms=()):
     return str(texte or "").strip()
 
 
+def retirer_nom_mal_lu(texte):
+    """« Service, allume la lumiere », « J'ai un fils. » : le detecteur a entendu
+    son nom, la transcription en a fait autre chose. Ce qui reste est la
+    demande : a partir du premier ordre reconnu, sinon apres la premiere
+    ponctuation (un nom tient en trois mots), sinon tout -- rien ne se perd."""
+    mots = str(texte or "").split()
+    for i in range(1, min(4, len(mots))):
+        suite = " ".join(mots[i:])
+        if _jv.comprendre(suite):
+            return suite
+    for i, m in enumerate(mots[:3]):
+        if m[-1] in ",.!?;:\u2026":
+            return " ".join(mots[i + 1:])
+    return "" if len(mots) <= 1 else " ".join(mots)
+
+
 def traiter_phrase(wav64, cfg, apres_coupure=False, deja_dit=False, breve=False, tour=None, avec_debut=False):
     """`avec_debut` : l'oreille a mis la phrase en suspens DEVANT sa suite --
     la transcription lit la phrase entiere, on ne recolle pas deux textes."""
@@ -7961,8 +8309,15 @@ def _traiter_texte(texte, cfg, tour, suspens, apres_coupure, deja_dit, breve, L,
     # « SURTOUT QU'IL N'APPARAISSE PAS POUR RIEN » : juste apres un reveil que
     # personne n'a lu, il faut son nom dans ce qui a ete dit (meme ecorche) ;
     # et parler DE lui (« Jarvis ecoute tout le temps ») n'est pas l'appeler.
+    mal_lu = False
     if premiere and not coupe and not JARVIS.get("reveil_verifie") and not appel_lisible(brut, noms):
-        return se_rendormir("pas de nom dans ce qu'il a entendu (%d mots)" % len(brut.split()))
+        # « JE GALERE ENCORE A L'APPELER » : le detecteur francais avait bien
+        # entendu « Jarvis », la transcription ecrivait « Service » ou « J'ai un
+        # fils » -- et il se rendormait sans un mot. Quand c'est LUI qui a
+        # reveille, et que personne ne parlait juste avant, on le croit.
+        mal_lu = JARVIS.get("reveil_par") == "nom" and not deja_dit
+        if not mal_lu:
+            return se_rendormir("pas de nom dans ce qu'il a entendu (%d mots)" % len(brut.split()))
     if premiere and not coupe and _jv.est_une_mention(brut, noms):
         return se_rendormir("on parlait de lui")
     garder_facons(brut)
@@ -7972,7 +8327,9 @@ def _traiter_texte(texte, cfg, tour, suspens, apres_coupure, deja_dit, breve, L,
         texte = _jv.retirer_mot_eveil(brut, noms, garder_avant=deja_dit or not premiere)
     else:
         texte = brut.strip()
-    if premiere and not coupe and texte == brut.strip() and not _jv.contient_nom(brut, noms):
+    if mal_lu:
+        texte = retirer_nom_mal_lu(texte)
+    elif premiere and not coupe and texte == brut.strip() and not _jv.contient_nom(brut, noms):
         texte = retirer_nom_ecorche(texte, noms)
     JARVIS["entendu"] = texte
     if code and not JARVIS.get("attente_code"):
@@ -32728,7 +33085,7 @@ class Panneau:
         self.texte(f, "Dis « Jarvis », puis ta demande -- ou a la fin : « baisse le son, Jarvis ». Avant son nom, "
                       "rien ne sort du micro : un petit modele compare chaque instant a ton « Jarvis », sans "
                       "transcrire. Apres, la phrase est transcrite sur ce PC (le moteur de la dictee, telecharge "
-                      "une fois, 456 Mo) ; le son n'est jamais enregistre. Clic droit sur l'icone › « Jarvis "
+                      "une fois) ; le son n'est jamais enregistre. Clic droit sur l'icone › « Jarvis "
                       "ecoute » pour couper en un geste.", BRUME, 8, largeur=500).pack(fill="x", pady=(8, 0))
 
         self.separateur(f, 12, 8)
@@ -32840,9 +33197,22 @@ class Panneau:
         self.bouton(ligne, "Actualiser la liste", self.remplir_micros, compact=True).pack(side="left")
         self.var_jarvis_micro.trace_add("write", lambda *_: self.choisir_micro())
 
+        f = self.repli(page, "comment il te comprend")
+        self.texte(f, "Ce qui transcrit ta phrase, sur ce PC : Cohere Transcribe 2. Le nouveau se telecharge en "
+                      "fond pendant que Jarvis ecoute ; l'ancien transcrit en attendant.",
+                   BRUME, 8, largeur=500).pack(fill="x")
+        self.var_dictee_moteur = tk.StringVar(value=moteur_voulu(self.cfg))
+        for cle, entree in MOTEURS.items():
+            self.radio(f, entree["nom"], self.var_dictee_moteur, cle).pack(fill="x")
+        self.radio(f, "Parakeet -- l'ancien", self.var_dictee_moteur, MOTEUR_ANCIEN).pack(fill="x")
+        self.var_dictee_moteur.trace_add("write", lambda *_: self.choisir_moteur())
+        self.txt_moteur = self.texte(f, "", BRUME, 8, largeur=500)
+        self.txt_moteur.pack(fill="x", pady=(4, 0))
+
         f = self.repli(page, "sa langue et sa voix")
         self.texte(f, "Il comprend le francais et l'anglais ; il repond dans la langue choisie. Ses voix sont "
-                      "calculees sur ce PC (Kokoro, 340 Mo une fois) ; le mode psychologue parle francais.",
+                      "calculees sur ce PC (Pocket TTS en francais, 117 Mo ; Kokoro en anglais, 340 Mo) ; le mode "
+                      "psychologue parle francais.",
                    BRUME, 8, largeur=500).pack(fill="x")
         self.var_jarvis_langue = tk.StringVar(value=langue_jarvis(self.cfg))
         self.radio(f, "English", self.var_jarvis_langue, "en").pack(fill="x")
@@ -32858,8 +33228,10 @@ class Panneau:
         self.titre(f, "voix francaise").pack(fill="x", pady=(8, 2))
         v_fr = voix_fr_choisie(self.cfg)
         self.var_voix_modele = tk.StringVar(value=v_fr if v_fr != "piper" else voix_choisie(self.cfg))
-        for cle, entree in _jv.VOIX_KOKORO_FR.items():
+        for cle, entree in _jv.VOIX_POCKET_FR.items():
             self.radio(f, entree["nom"], self.var_voix_modele, cle).pack(fill="x")
+        for cle, entree in _jv.VOIX_KOKORO_FR.items():
+            self.radio(f, "Kokoro : " + entree["nom"], self.var_voix_modele, cle).pack(fill="x")
         for cle, entree in _jv.VOIX_PIPER.items():
             self.radio(f, "Piper : " + entree["nom"], self.var_voix_modele, cle).pack(fill="x")
         self.radio(f, "Voix de Windows", self.var_voix_modele, "windows").pack(fill="x")
@@ -33391,6 +33763,12 @@ class Panneau:
 
     def choisir_voix(self):
         v = self.var_voix_modele.get()
+        if v in _jv.VOIX_POCKET_FR:
+            self.cfg["jarvis_voix_fr"] = v
+            sauver_config(self.cfg)
+            if not pocket_present() and POCKET["etat"] != "preparation":
+                POCKET["etat"] = "absent"        # la veille le fait venir
+            return
         if v in _jv.VOIX_KOKORO_FR:
             # la veille recharge la voix (sa signature change) et, s'il le
             # faut, fait venir Kokoro
@@ -33405,6 +33783,12 @@ class Panneau:
         if self.cfg["jarvis_voix_modele"] != "windows" and not voix_presente(self.cfg["jarvis_voix_modele"]):
             PIPER["etat"] = "absent"
             threading.Thread(target=preparer_piper, args=(self.cfg,), daemon=True).start()
+
+    def choisir_moteur(self):
+        self.cfg["dictee_moteur"] = self.var_dictee_moteur.get()
+        sauver_config(self.cfg)
+        if MOTEUR_MAJ["etat"] != "preparation":
+            MOTEUR_MAJ.update(etat="absent", message="", prochain=0.0, n=0)     # la veille le fait venir
 
     def choisir_langue(self):
         self.cfg["jarvis_langue"] = self.var_jarvis_langue.get()
@@ -33529,7 +33913,18 @@ class Panneau:
                 self.txt_jarvis_chrono.configure(text=chrono)
         a = JARVIS.get("apprentissage")
         self.txt_jarvis_appris.configure(text=(a or {}).get("message", ""))
-        if voix_fr_choisie(self.cfg) != "piper":
+        if pocket_voulu(self.cfg):
+            if voix_prete("fr") and pocket_pret(self.cfg):
+                piper = "Voix chargee : elle repond tout de suite."
+            elif POCKET["etat"] == "preparation":
+                piper = "Telechargement de sa voix : %d %% (Piper parle en attendant)." % (POCKET["progres"] * 100)
+            elif POCKET["etat"] == "erreur":
+                piper = POCKET.get("message") or "Sa voix n'a pas pu venir : Piper parle a sa place."
+            elif pocket_present():
+                piper = "Voix telechargee ; elle se charge quand Jarvis ecoute."
+            else:
+                piper = "Sa voix se telecharge quand Jarvis ecoute (117 Mo, une fois)."
+        elif voix_fr_choisie(self.cfg) != "piper":
             if voix_prete("fr") and kokoro_fr_pret(self.cfg):
                 piper = "Voix Kokoro chargee : elle repond tout de suite."
             elif KOKORO["etat"] == "preparation":
@@ -33552,6 +33947,7 @@ class Panneau:
         else:
             piper = PIPER.get("message") or "La voix se telecharge quand Jarvis ecoute."
         self.txt_piper.configure(text=piper)
+        self.txt_moteur.configure(text=texte_moteur(self.cfg))
         if langue_jarvis(self.cfg) != "en":
             kokoro = "Jarvis parle francais : la voix anglaise ne sert pas."
         elif KOKORO["etat"] == "preparation":
@@ -36142,7 +36538,10 @@ if __name__ == "__main__":
     # d'instance unique — il attend un son et rend un texte, rien d'autre.
     if DICTEE_ENFANT_ARG in sys.argv:
         _i = sys.argv.index(DICTEE_ENFANT_ARG)
-        moteur_dictee_enfant(sys.argv[_i + 1], sys.argv[_i + 2])
+        _suite = sys.argv[_i + 3:_i + 5]
+        moteur_dictee_enfant(sys.argv[_i + 1], sys.argv[_i + 2],
+                             moteur=_suite[0] if _suite else MOTEUR_ANCIEN,
+                             langue=_suite[1] if len(_suite) > 1 else "fr")
         sys.exit(0)
     # Le processus de l'oreille de Jarvis : le micro, le mot d'eveil, rien d'autre.
     if JARVIS_ENFANT_ARG in sys.argv:

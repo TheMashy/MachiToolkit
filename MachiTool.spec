@@ -57,6 +57,11 @@ for paquet in ('bleak', 'winrt', 'mss', 'soundcard', 'cffi', 'numpy',
     binaries += b
     hiddenimports += h
 
+# Ce que Jarvis lit a cote de lui (voir jarvis.fichier_livre) : le detecteur de
+# « Jarvis » dit en francais, et les invites de ses voix francaises.
+for f in ('jarvis_fr.npz', 'voix_fr.npz'):
+    datas.append((os.path.join(RACINE, f), '.'))
+
 icone = os.path.join(RACINE, 'icone.ico')
 
 # L'icone sert deux fois : gravee dans le .exe par le parametre icon
