@@ -21,7 +21,12 @@ CE QUI EST PROMIS, ET QUE CE CODE TIENT :
     lumiere », jamais la phrase ;
   - aucun crochet clavier, aucun raccourci global.
 
-LE MOT D'EVEIL, DEUX CHEMINS.
+LE MOT D'EVEIL, TROIS CHEMINS.
+  « Jarvis », dit a la francaise : un petit reseau a nous (`NomFrancais`),
+  appris sur des voix de synthese francaises, des centaines d'heures de sons
+  et des dizaines d'heures de francais lu. Il entend le nom de n'importe qui,
+  sans rien apprendre, et n'a jamais entendu la voix de personne en particulier.
+
   « Hey Jarvis » : le modele pre-entraine d'openWakeWord (David Scripka,
   code Apache-2.0, modeles CC BY-NC-SA 4.0 -- usage personnel), reimplemente
   ici avec onnxruntime seul : le paquet officiel tire scipy et scikit-learn,
@@ -147,6 +152,25 @@ PAROLE_DOUCE_MIN = 150.0
 MA_VOIX_VOLUME = 0.5
 
 
+# LE DETECTEUR FRANCAIS (NomFrancais) : deux zones lui aussi. Au-dessus de
+# `seuil_nom`, c'est son nom : reveil direct, sans transcription -- elle lisait
+# « Service » et rejetait de vrais appels. Entre NOM_DOUTE et lui, pas net :
+# direct si ca ressemble AUSSI a un « Jarvis » que tu as appris (deux temoins
+# valent mieux qu'un), sinon verifie en le transcrivant.
+NOM_DOUTE = 0.35
+# Avec « seulement ma voix », il ne te connait pas : l'appel doit en plus etre
+# dit a peu pres a ton volume (la tele au fond de la piece arrive bien plus bas).
+NOM_VOLUME = 0.35
+NOM_REPLI = 0.75              # sans transcription, un « pas net » passe a 75 % du seuil
+NOM_PAROLE_MIN = 30.0         # int16 : en dessous, personne ne parle -- le reseau juge du reste
+
+
+def seuil_nom(sensibilite):
+    """0,9 au milieu ; 0,97 tout en bas (strict), 0,7 tout en haut."""
+    s = max(0.0, min(1.0, float(sensibilite)))
+    return round(0.97 - 0.14 * s if s <= 0.5 else 0.9 - 0.4 * (s - 0.5), 3)
+
+
 # « JARVIS GALERE VRAIMENT A RECONNAITRE MA VOIX. » Les seuils ci-dessus ont
 # ete cales sur des voix de synthese, tres regulieres : leurs « Jarvis »
 # s'ecartent de 0,02. Une vraie voix, d'un essai a l'autre, s'ecarte de 0,10 a
@@ -211,6 +235,73 @@ def _options():
     return o
 
 
+# « JE GALERE ENCORE A L'APPELER. » Mesure sur quatorze « Jarvis » d'une vraie
+# voix, micro faible : le modele anglais d'openWakeWord en attrapait UN -- il a
+# appris « Hey Jarvis » a l'anglaise. Et la transcription, qui tranchait les
+# appels pas nets, lisait « Service », « Dix janvis », « J'ai un fils » : de
+# vrais appels rejetes en silence.
+#
+# D'ou ce detecteur, appris pour CE mot dit en francais. Il lit les memes
+# empreintes que le reste (80 ms, 96 nombres) sur 1,28 s, par trois petites
+# convolutions et une couche : ~40 000 nombres, calcules ici avec numpy, sans
+# modele a telecharger. Ce qu'il a appris : ~3 600 « Jarvis » dits par une
+# trentaine de voix de synthese (Piper, Pocket TTS, Supertonic), a tous les
+# volumes, dans des pieces et des bruits tires au sort, avec ou sans phrase
+# avant et apres ; contre 2 300 mots voisins (« j'arrive », « service »,
+# « Travis », « jardin »...), 280 heures de sons varies et du francais lu. AUCUNE
+# VRAIE VOIX DE LA PERSONNE n'y est : le fichier est public.
+NOM_MODELE = "jarvis_fr.npz"
+NOM_FENETRE = 16                  # empreintes lues a la fois : 1,28 s
+
+
+def fichier_livre(nom):
+    """Un fichier livre avec Jarvis : a cote de ce module, ou dans l'exe. None
+    s'il manque."""
+    import sys
+    for racine in (getattr(sys, "_MEIPASS", None), os.path.dirname(os.path.abspath(__file__))):
+        if racine and os.path.isfile(os.path.join(racine, nom)):
+            return os.path.join(racine, nom)
+    return None
+
+
+def chemin_nom():
+    return fichier_livre(NOM_MODELE)
+
+
+class NomFrancais:
+    """Le detecteur de « Jarvis » dit en francais : `note(emp)` rend, de 0 a 1,
+    si le nom vient d'etre dit. `emp` : les 16 dernieres empreintes, BRUTES
+    (pas normees)."""
+
+    def __init__(self, chemin):
+        import numpy as np
+        self.np = np
+        with np.load(chemin, allow_pickle=False) as f:
+            self.p = {k: f[k].astype(np.float32) for k in f.files}
+
+    def note(self, emp):
+        np, p = self.np, self.p
+        x = np.asarray(emp, np.float32)[-NOM_FENETRE:]
+        if len(x) < NOM_FENETRE:
+            return 0.0
+        h = np.maximum(0, ((x - p["mu"]) / p["sd"]) @ p["w1"] + p["b1"])
+        for w, b in (("w2", "b2"), ("w3", "b3")):
+            h = np.maximum(0, np.concatenate([h[:-2], h[1:-1], h[2:]], axis=1) @ p[w] + p[b])
+        h = np.maximum(0, h.reshape(-1) @ p["w4"] + p["b4"])
+        z = float((h @ p["w5"] + p["b5"])[0])
+        return 1.0 / (1.0 + math.exp(-max(-30.0, min(30.0, z))))
+
+
+def charger_nom():
+    """Le detecteur francais s'il est la et lisible, sinon None (il reste la
+    voix apprise et « Hey Jarvis »)."""
+    try:
+        chemin = chemin_nom()
+        return NomFrancais(chemin) if chemin else None
+    except Exception:
+        return None
+
+
 class Empreintes:
     """Le son, trame par trame, devient une empreinte de 96 nombres (et, si
     le modele est la, un score « hey jarvis »).
@@ -219,10 +310,12 @@ class Empreintes:
     les 1280 + 480 derniers echantillons, /10 + 2, fenetre de 76 trames mel,
     empreinte, et le classifieur sur les 16 dernieres empreintes."""
 
-    def __init__(self, dossier, avec_hey=True):
+    def __init__(self, dossier, avec_hey=True, nom=None):
         import numpy as np
         import onnxruntime as rt
         self.np = np
+        self.nom_m = nom              # le detecteur francais (NomFrancais), ou None
+        self.note_nom = None          # sa derniere note, None sans lui
         o = _options()
         p = ["CPUExecutionProvider"]
         self.mel_m = rt.InferenceSession(os.path.join(dossier, MODELES[0]), o, providers=p)
@@ -266,6 +359,8 @@ class Empreintes:
             score = float(self.hey_m.run(None, {self.hey_in: self.emp[-16:][None].astype(np.float32)})[0].reshape(-1)[0])
             if self.n <= 5:          # la reference ignore les cinq premieres
                 score = 0.0
+        if self.nom_m is not None:
+            self.note_nom = self.nom_m.note(self.emp[-NOM_FENETRE:]) if self.n > 5 else 0.0
         return score, e
 
 
@@ -449,6 +544,13 @@ class Detecteur:
         self.queue_proche = 0         # reconnu avant sa fin : combien de trames du mot restent a venir
         self.ma_voix = False          # seulement ta voix, de pres (voir MA_VOIX_VOLUME)
         self.trop_loin = 0            # les appels ecartes parce que trop bas (l'indicateur)
+        # le detecteur francais : la note d'une trame seule saute ; on lit la moyenne de deux
+        self.seuil_nom = seuil_nom(sensibilite)
+        self.notes_nom = deque(maxlen=2)
+        # LE NIVEAU DE TA VOIX, RELEVE A CHAQUE APPEL NET : un micro faible met
+        # toute la phrase sous les planchers fixes, et la demande se fermait au
+        # milieu d'un mot. Qui appelle a 300 parle a 300.
+        self.niveau_appel = None
 
     def longueur_mot(self):
         """La longueur d'un « Jarvis », en trames : celle du gabarit le plus
@@ -523,20 +625,73 @@ class Detecteur:
         self.trop_loin += 1
         return False
 
+    def _niveau_connu(self):
+        """Le niveau de ta voix : le plus bas de celui appris et de celui du
+        dernier appel net. None : on ne sait pas encore."""
+        connus = [n for n in (self.niveau_appris, self.niveau_appel) if n]
+        return min(connus) if connus else None
+
     def parle(self, rms):
         # le plancher absolu se cale sur TON micro : un micro faible ne passait jamais 300
-        mini = min(PAROLE_MIN, 0.45 * self.niveau_appris) if self.niveau_appris else PAROLE_MIN
+        n = self._niveau_connu()
+        mini = min(PAROLE_MIN, 0.45 * n) if n else PAROLE_MIN
         return rms > max(PAROLE_FACTEUR * (self.plancher or mini), mini)
 
     def parle_doucement(self, rms):
-        mini = min(PAROLE_DOUCE_MIN, 0.25 * self.niveau_appris) if self.niveau_appris else PAROLE_DOUCE_MIN
+        n = self._niveau_connu()
+        mini = min(PAROLE_DOUCE_MIN, 0.25 * n) if n else PAROLE_DOUCE_MIN
         return rms > max(PAROLE_DOUCE_FACTEUR * (self.plancher or mini), mini)
+
+    def note_du_nom(self):
+        """La note du detecteur francais, lissee sur deux trames (None sans lui)."""
+        if not self.notes_nom or self.notes_nom[-1] is None:
+            return None
+        return sum(self.notes_nom) / len(self.notes_nom)
+
+    def _appel_par_le_nom(self, distance=None):
+        """« direct », « doute » ou None : ce que dit le detecteur francais.
+        `distance` : celle de tes « Jarvis » appris, s'il y en a."""
+        note = self.note_du_nom()
+        if note is None or note < min(NOM_DOUTE, self.seuil_nom):
+            return None
+        # de la voix, a l'instant -- PAS de plancher absolu : c'est le reseau qui
+        # dit si c'est son nom, et un « Jarvis » dit bas arrive a 150 sur un
+        # micro faible
+        niv, pv = list(self.niveaux)[-12:], list(self.voix)[-12:]
+        voix = [r for r, q in zip(niv, pv)
+                if q >= VAD_SEUIL_SUITE and r > max(1.5 * (self.plancher or 0.0), NOM_PAROLE_MIN)]
+        if len(voix) < 2:
+            return None
+        if self.seule_ta_voix() and max(voix) < NOM_VOLUME * self.niveau_appris:
+            self.trop_loin += 1
+            return None
+        if note >= self.seuil_nom:
+            return "direct"
+        if distance is not None and distance <= self.seuil_verifie:
+            return "direct"
+        return "doute" if self.tolerance else None
+
+    def _reveiller(self, genre, score):
+        """Un appel net : deux secondes de repos, et le niveau de ta voix."""
+        self.repos_jusqua = self.n + 25
+        self.en_doute = None
+        self.notes_nom.clear()
+        niv, pv = list(self.niveaux)[-12:], list(self.voix)[-12:]
+        voix = sorted(r for r, q in zip(niv, pv)
+                      if q >= VAD_SEUIL_SUITE and r > 1.5 * (self.plancher or 0.0))
+        if self.vad is not None and len(voix) >= 3:
+            self.niveau_appel = voix[len(voix) // 2]
+        return (genre, score)
 
     def _doute(self, genre, score, meilleur_si_plus_petit=True):
         """Un appel pas net : on garde le meilleur, il sera rendu s'il ne
         devient pas net dans les trames qui suivent."""
         d = self.en_doute
-        if d is None or (score < d[2] if meilleur_si_plus_petit else score > d[2]):
+        if d is not None and "nom" in (genre, d[1]) and genre != d[1]:
+            mieux = genre == "nom"            # une note et une distance ne se comparent pas
+        else:
+            mieux = d is None or (score < d[2] if meilleur_si_plus_petit else score > d[2])
+        if mieux:
             self.en_doute = (self.n, genre, score)
 
     def _rendre_doute(self):
@@ -580,6 +735,7 @@ class Detecteur:
         self.avant.append(np.asarray(x, dtype=np.int16))
         self.emps.append(normer(e))
         self.niveaux.append(rms)
+        self.notes_nom.append(getattr(self.e, "note_nom", None))
         # de la PAROLE : du volume, et une voix humaine (pas un clic, une porte, la musique)
         if self.parle(rms) and self.humaine():
             self.derniere_parole = self.n
@@ -587,6 +743,7 @@ class Detecteur:
             self.derniere_parole_douce = self.n
         if not chercher or self.n < self.repos_jusqua:
             self.en_doute = None
+            self.notes_nom.clear()
             return None
         # « Hey Jarvis » : le modele anglais ne connait pas ta voix et n'exige
         # pas un mot -- il faut qu'on vienne de PARLER, et, ta voix apprise, il
@@ -598,18 +755,16 @@ class Detecteur:
             if self.verifier_tout and self.gabarits:
                 self._doute("hey", score, meilleur_si_plus_petit=False)
             else:
-                self.repos_jusqua = self.n + 25
-                self.en_doute = None
-                return ("hey", score)
+                return self._reveiller("hey", score)
         elif hey and self.tolerance and recente and score >= self.seuil_hey * TOLERANCE_HEY:
             self._doute("hey", score, meilleur_si_plus_petit=False)
         if not self.gabarits:
-            return self._rendre_doute()
+            return self._conclure()
         # Rien a comparer si personne n'a parle a l'instant : economise le
         # calcul, et un silence ne peut pas ressembler a un mot. (Parole
         # « douce » : un « jarvis » dit bas doit etre compare aussi.)
-        if self.n - self.derniere_parole_douce > GABARIT_FIN + 3:
-            return self._rendre_doute()
+        if self.n - self.derniere_parole_douce > GABARIT_FIN + 3 and self._appel_par_le_nom() is None:
+            return self._conclure()
         x_ = np.array(self.emps)
         meilleur = 9.0
         self.plus_proche = None
@@ -632,18 +787,26 @@ class Detecteur:
         voise_doux = sum(1 for r, q in zip(niv, pv)
                          if q >= VAD_SEUIL and self.parle_doucement(r)) >= TRAMES_VOISEES_MIN
         if (meilleur <= self.seuil_verifie if self.tolerance else meilleur <= self.seuil) and not self.assez_pres(k):
-            return self._rendre_doute()       # ta facon de le dire, mais trop loin, trop bas : pas toi au micro
+            return self._conclure()           # ta facon de le dire, mais trop loin, trop bas : pas toi au micro
         if meilleur <= self.seuil and voise:
             # un « Jarvis » que TU as appris : il se reveille ; une facon apprise
             # seul se verifie d'abord (quand la transcription est prete)
             if self.verifier_tout and not self.proche_manuel:
                 self._doute("voix", meilleur)
-                return self._rendre_doute()
-            self.repos_jusqua = self.n + 25
-            self.en_doute = None
-            return ("voix", meilleur)
+                return self._conclure(meilleur)
+            return self._reveiller("voix", meilleur)
         if self.tolerance and voise_doux and meilleur <= self.seuil_verifie:
             self._doute("voix", meilleur)
+        return self._conclure(meilleur)
+
+    def _conclure(self, distance=None):
+        """Ce que les autres chemins n'ont pas tranche : le detecteur francais,
+        puis les appels pas nets en attente."""
+        avis = self._appel_par_le_nom(distance)
+        if avis == "direct":
+            return self._reveiller("nom", self.note_du_nom())
+        if avis == "doute":
+            self._doute("nom", self.note_du_nom(), meilleur_si_plus_petit=False)
         return self._rendre_doute()
 
     def son_d_avant(self, trames=None):
@@ -905,6 +1068,133 @@ def son_ancre(son, porteuse, frequence, debut=None):
     gain = min(1.5, max(0.05, niveau / niveau_p)) if niveau_p > 0 and niveau > 0 else 1.0
     x = np.concatenate([porteuse * gain, np.zeros(int(ANCRE_BLANC_S * frequence), np.float32), son])
     return x, len(porteuse) / float(frequence) + ANCRE_BLANC_S / 2
+
+
+# ----------------------------------------------------------------------
+#  LA LANGUE IMPOSEE, ET UN VOCABULAIRE
+#
+#  « Il galere encore a comprendre exactement ma phrase. » Cohere Transcribe 2
+#  (Apache 2.0) est un modele a qui on DIT la langue : plus besoin de porteuse,
+#  « non » ne s'ecrit plus « Não ». Il enleve aussi les « euh » tout seul.
+#
+#  Et il ecrit mot a mot, en choisissant a chaque pas parmi des morceaux de
+#  mots : on peut donc lui souffler les noms qu'il ne connait pas. Un morceau
+#  qui commence ou continue un mot du vocabulaire gagne VOCAB_GAIN -- assez pour
+#  passer devant un presque pareil (« Jarvie », « Chavis »), pas devant ce qu'il
+#  a vraiment entendu (VOCAB_MARGE : un morceau trop peu probable n'est pas
+#  souffle). MESURE, petit modele, cinq voix francaises : « Jarvis » ecrit juste
+#  6 % sans, 75 % avec ; commandes justes 65 -> 69 % ; et sur de la lecture
+#  ordinaire, rien ne change (4,4 et 4,5 % de mots rates), aucun « Jarvis » en trop.
+# ----------------------------------------------------------------------
+
+VOCAB_GAIN = 4.0
+VOCAB_MARGE = 6.0
+VOCAB_CHOIX = 40                  # les morceaux regardes a chaque pas
+VOCABULAIRE = ("jarvis", "spotify", "youtube", "discord", "netflix", "twitch", "braindebugger",
+               "guirlande", "minuteur", "onglet", "luminosite", "agenda")
+MORCEAU_MAX_S = 28.0              # au-dela, ce modele perd le fil : on coupe dans un silence
+MORCEAU_MIN_S = 16.0
+
+
+def _lettres_nues(s):
+    return "".join(c for c in unicodedata.normalize("NFD", str(s).lower()) if unicodedata.category(c) != "Mn")
+
+
+class Vocabulaire:
+    """Les mots a souffler, et le souffle : `choisir(scores, mot, pieces)` rend
+    le morceau suivant, d'apres les scores du modele et le mot deja commence."""
+
+    def __init__(self, mots, gain=VOCAB_GAIN):
+        self.mots = {m for m in (_lettres_nues(x).strip() for x in mots) if len(m) >= 4}
+        self.debuts = {m[:i] for m in self.mots for i in range(2, len(m) + 1)}
+        self.gain = float(gain)
+
+    @staticmethod
+    def suite(mot, piece):
+        """Le mot en cours, une fois ce morceau ecrit (une espace en commence un)."""
+        return _lettres_nues(piece.strip()) if piece.startswith(" ") else mot + _lettres_nues(piece)
+
+    def choisir(self, scores, mot, pieces):
+        import numpy as np
+        s = np.asarray(scores, np.float32)
+        haut = float(s.max())
+        k = min(VOCAB_CHOIX, len(s))
+        meilleur, note = int(s.argmax()), -1e9
+        for j in np.argpartition(s, -k)[-k:]:
+            v = float(s[j]) - haut
+            if v < -VOCAB_MARGE:
+                continue
+            piece = pieces.get(int(j))
+            if piece and self.suite(mot, piece) in self.debuts:
+                v += self.gain
+            if v > note:
+                meilleur, note = int(j), v
+        return meilleur
+
+
+def poser_vocabulaire(modele, vocabulaire):
+    """Fait passer le choix de chaque morceau par le vocabulaire. Le decodage
+    d'onnx-asr 0.14 est remplace par le meme, a ce choix pres ; s'il a change
+    de forme, on n'y touche pas (il transcrit sans vocabulaire). Rend vrai si
+    c'est pose."""
+    asr = getattr(modele, "asr", modele)
+    if not vocabulaire or not all(hasattr(asr, a) for a in (
+            "_decode", "_pieces", "_cache_slots", "_kv_size", "_cache_dtype", "_eos_token_id",
+            "_max_sequence_length", "_generate")):
+        return False
+    import numpy as np
+    try:
+        from onnx_asr.onnx import create_ort_value
+    except Exception:
+        return False
+    pieces = {i: (b.decode("utf-8", "ignore") if isinstance(b, bytes) else str(b))
+              for i, b in asr._pieces.items()}
+
+    def ecrire(sons, masque, invite):
+        n = sons.shape()[0]
+        ids = np.tile(np.asarray(invite, np.int64), (n, 1))
+        memoire = create_ort_value(np.empty((asr._cache_slots, n, 0, asr._kv_size), dtype=asr._cache_dtype))
+        fini, mots = np.zeros(n, bool), [""] * n
+        for _ in range(asr._max_sequence_length - len(invite)):
+            scores, memoire = asr._decode(ids, sons, masque, memoire)
+            s = scores[:, -1]
+            suivants = np.array([vocabulaire.choisir(s[i], mots[i], pieces) for i in range(n)], np.int64)
+            fini |= suivants == asr._eos_token_id
+            if fini.all():
+                break
+            for i in np.flatnonzero(~fini):
+                j = int(suivants[i])
+                mots[i] = vocabulaire.suite(mots[i], pieces.get(j, " "))
+                yield int(i), j, float(s[i, j])
+            suivants[fini] = asr._eos_token_id
+            ids = suivants[:, None]
+
+    asr._generate = ecrire
+    return True
+
+
+def couper_aux_silences(son, frequence, maximum=MORCEAU_MAX_S, minimum=MORCEAU_MIN_S):
+    """Un long son, en morceaux d'au plus `maximum` secondes, chacun coupe la ou
+    c'est le plus calme."""
+    import numpy as np
+    son = np.asarray(son).reshape(-1)
+    morceaux, pas = [], max(1, int(0.02 * frequence))
+    while len(son) > maximum * frequence:
+        a, b = int(minimum * frequence), int(maximum * frequence)
+        zone = son[a:b].astype(np.float32)
+        zone = zone[:len(zone) // pas * pas].reshape(-1, pas)
+        e = np.convolve((zone ** 2).mean(axis=1), np.ones(15) / 15.0, "valid")     # 300 ms de calme
+        c = a + (int(np.argmin(e)) + 7) * pas
+        morceaux.append(son[:c])
+        son = son[c:]
+    return morceaux + [son]
+
+
+def reconnaitre_langue(modele, son, frequence, langue="fr"):
+    """Le texte d'un son, dans la langue qu'on dit (None : il la devine)."""
+    textes = [str(modele.recognize(m, sample_rate=frequence, language=langue, verbatim=False) or "").strip()
+              for m in couper_aux_silences(son, frequence)]
+    return " ".join(x for x in textes if x)
 
 
 def reconnaitre(modele, son, frequence, porteuse=None):
@@ -2632,6 +2922,261 @@ class SyntheseKokoro:
 
 
 # ======================================================================
+#  SA VOIX FRANCAISE, PAR POCKET TTS
+#
+#  « Un truc qui charge plutot vite et qui repond en francais sans trop
+#  d'accent ? » Kokoro n'a qu'une voix francaise, une femme : sa voix d'homme
+#  etait un melange avec un Anglais, et l'accent s'entendait. Pocket TTS
+#  (Kyutai, 2026, CC BY 4.0) a un modele APPRIS EN FRANCAIS, et prend la voix de
+#  quelques secondes de lecture : ici, des lecteurs francais de livres audio
+#  (CML-TTS, CC BY 4.0, ceux que Kyutai propose pour ce modele).
+#
+#  MESURE (six phrases de Jarvis relues par Parakeet, deux coeurs) :
+#      Kokoro « Jarvis »   2,0 s avant le premier son, 9 % de mots rates
+#      Pocket TTS          0,06 s, et 0 a 3 % selon la voix
+#  Il se charge en 0,3 s, tourne sur le processeur, pese 117 Mo au lieu de 340.
+#
+#  Il ecrit le son comme un modele de langue ecrit du texte : 80 ms a la fois,
+#  chacune d'apres les precedentes, jusqu'a ce qu'il juge la phrase finie.
+#
+#  UNE VOIX, C'EST UNE INVITE : ~90 vecteurs de 1024 nombres (fabriques une
+#  fois pour toutes par l'encodeur de Kyutai), lus avant le texte. 200 Ko
+#  chacune, dans `voix_fr.npz`, a cote de ce fichier.
+# ======================================================================
+
+POCKET_SOURCE = "https://huggingface.co/Vincweb/pocket-tts-french-onnx/resolve/%s/"
+POCKET_REVISION = "84541283b060685dbc7f9f9d8066f4b00235820c"
+# La taille exacte et l'empreinte de chaque fichier : un telechargement coupe ou
+# un fichier remplace en amont ne passe jamais.
+POCKET_FICHIERS = {
+    "flow_lm_main_int8.onnx": (76063417, "fbdafb5f3f004565114aca628ebf96c4c5c6e861d953f293351c2c585fbc211f"),
+    "flow_lm_flow_int8.onnx": (9966003, "edee960ed0d3783bc31c9d3ae182884562193d78bbc3ab28fefa23bd2949e0e4"),
+    "mimi_decoder_int8.onnx": (22688110, "b7fd081d6ee991521553a32ffc19981bc40a68042c3219cd1b6845c983c84e21"),
+    "text_embeddings.f16": (8194048, "00cbfe5ea0e0a93689e07917750cc99193af02800e35190333dbbcef50a6d2af"),
+    "tokenizer.json": (246403, "6211acffe9cb95172f71f0051f18e26ea305b2b32ea00b331ee976551c70887f"),
+}
+POCKET_FREQ = 24000
+POCKET_IMAGE_S = 0.08              # une image : 80 ms de son
+POCKET_TEMPERATURE = 0.3
+POCKET_FIN = -4.0                  # au-dessus de ca, il juge la phrase finie
+POCKET_MAX_JETONS = 50             # appris phrase par phrase : au-dela, on coupe
+VOIX_POCKET_FICHIER = "voix_fr.npz"
+VOIX_POCKET_FR = {
+    "gabriel": {"nom": "Gabriel -- homme, grave et pose (un vrai lecteur francais)"},
+    "victor": {"nom": "Victor -- homme, tres grave"},
+    "hugo": {"nom": "Hugo -- homme, grave"},
+    "louis": {"nom": "Louis -- homme, plus leger"},
+    "paul": {"nom": "Paul -- homme, plus clair"},
+}
+POCKET_DEFAUT = "gabriel"
+# ce que le modele ne lit pas, et ce qu'on met a la place (sa configuration)
+_POCKET_REMPLACE = str.maketrans({'"': "", "\u201c": "", "\u201d": "", "\u201e": "", "\u00ab": "", "\u00bb": "",
+                                  "\u2019": "'", "\u2018": "'", ":": ",", ";": ",", "(": "", ")": "",
+                                  "[": "", "]": "", "\n": " ", "\r": " "})
+
+
+def chemin_voix_pocket():
+    """Le fichier des voix : a cote de ce module, ou dans l'exe."""
+    return fichier_livre(VOIX_POCKET_FICHIER)
+
+
+class JetonsPocket:
+    """Le decoupage du texte en jetons (SentencePiece « Unigram ») : la suite
+    de morceaux la plus probable, mot par mot ; un caractere inconnu se lit
+    octet par octet. Fait ici : la bibliotheque `tokenizers` pese plus que lui."""
+
+    def __init__(self, chemin):
+        with open(chemin, encoding="utf-8") as f:
+            vocab = json.load(f)["model"]["vocab"]
+        self.ids = {m: (i, float(s)) for i, (m, s) in enumerate(vocab)}
+        self.long = max(len(m) for m in self.ids)
+        self.pire = min(s for _, s in self.ids.values()) - 10.0
+
+    def _mot(self, mot):
+        n = len(mot)
+        note, chemin = [0.0] + [-1e18] * n, [None] * (n + 1)
+        for i in range(n):
+            if note[i] <= -1e17:
+                continue
+            for j in range(i + 1, min(n, i + self.long) + 1):
+                e = self.ids.get(mot[i:j])
+                if e is not None and not (mot[i] == "<" and j - i > 1):
+                    if note[i] + e[1] > note[j]:
+                        note[j], chemin[j] = note[i] + e[1], (i, e[0])
+            if note[i] + self.pire > note[i + 1]:
+                note[i + 1], chemin[i + 1] = note[i] + self.pire, (i, None)
+        out, j = [], n
+        while j > 0:
+            i, ident = chemin[j]
+            if ident is None:
+                out[:0] = [self.ids["<0x%02X>" % o][0] for o in mot[i:j].encode("utf-8")]
+            else:
+                out.insert(0, ident)
+            j = i
+        return out
+
+    def __call__(self, texte):
+        out = []
+        for mot in str(texte).split(" "):
+            out += self._mot("\u2581" + mot)
+        return out
+
+
+def texte_pocket(texte):
+    """Le texte comme le modele l'a appris : une phrase, une majuscule au
+    debut, un point a la fin. Vide s'il n'y a rien a dire."""
+    t = " ".join(str(texte or "").translate(_POCKET_REMPLACE).replace("\u2013", ",").replace("\u2014", ",").split())
+    t = re.sub(r"([.!?\u2026])\s*[,;:]", r"\1", t)
+    t = re.sub(r"\s+,", ",", t).strip(" ,")
+    if not re.search(r"\w", t):
+        return ""
+    t = t[0].upper() + t[1:]
+    return t if t[-1] in ".!?\u2026" else t.rstrip(",;:- ") + "."
+
+
+def etirer(son, lenteur, frequence):
+    """Plus pose (> 1) ou plus vif (< 1), SANS changer la hauteur : des tranches
+    de 30 ms reposees plus ou moins serrees, chacune recalee pour prolonger la
+    precedente (WSOLA)."""
+    import numpy as np
+    son = np.asarray(son, dtype=np.float32).reshape(-1)
+    lenteur = max(0.5, min(2.0, float(lenteur or 1.0)))
+    f = int(0.03 * frequence) // 2 * 2
+    if abs(lenteur - 1.0) < 0.02 or len(son) < 4 * f:
+        return son
+    pas, jeu, fen = f // 2, f // 4, np.hanning(f + 1)[:f].astype(np.float32)
+    n = int(len(son) * lenteur)
+    src = np.concatenate([np.zeros(jeu, np.float32), son, np.zeros(2 * f + jeu, np.float32)])
+    out, poids = np.zeros(n + 2 * f, np.float32), np.zeros(n + 2 * f, np.float32)
+    suite = None
+    for s in range(0, n, pas):
+        a = jeu + int(s / lenteur)
+        if suite is not None:
+            zone = src[a - jeu:a + jeu + f]
+            a += int(np.argmax(np.correlate(zone, suite, "valid"))) - jeu
+        out[s:s + f] += src[a:a + f] * fen
+        poids[s:s + f] += fen
+        suite = src[a + pas:a + pas + f]
+        if len(suite) < f or a + pas + f + 2 * jeu > len(src):
+            break
+    return (out / np.maximum(poids, 1e-3))[:n]
+
+
+class SynthesePocket:
+    """Pocket TTS, charge UNE fois. Meme interface que `Synthese` : la Bouche
+    ne sait pas laquelle elle fait parler."""
+
+    _SESSIONS = {}
+    _VERROU = threading.Lock()
+
+    def __init__(self, dossier, fichier_voix, voix=None, fils=2, graine=None):
+        import numpy as np
+        import onnxruntime as rt
+        self.np = np
+        with SynthesePocket._VERROU:
+            cle = os.path.abspath(dossier)
+            if cle not in SynthesePocket._SESSIONS:
+                o = rt.SessionOptions()
+                o.intra_op_num_threads = max(1, int(fils))
+                o.inter_op_num_threads = 1
+                SynthesePocket._SESSIONS[cle] = [
+                    rt.InferenceSession(os.path.join(dossier, n), o, providers=["CPUExecutionProvider"])
+                    for n in ("flow_lm_main_int8.onnx", "flow_lm_flow_int8.onnx", "mimi_decoder_int8.onnx")]
+            self.principal, self.flux, self.decodeur = SynthesePocket._SESSIONS[cle]
+        self.table = np.fromfile(os.path.join(dossier, "text_embeddings.f16"), np.float16).reshape(-1, 1024)
+        self.jetons = JetonsPocket(os.path.join(dossier, "tokenizer.json"))
+        self.sorties_p = [s.name for s in self.principal.get_outputs()][2:]
+        self.sorties_d = [s.name for s in self.decodeur.get_outputs()][1:]
+        self.n_couches = sum(1 for i in self.principal.get_inputs() if i.name.startswith("cache_"))
+        self.alea = np.random.default_rng(graine)
+        self.frequence, self.langue = POCKET_FREQ, "fr"
+        with np.load(fichier_voix, allow_pickle=False) as v:
+            nom = voix if voix in v.files else POCKET_DEFAUT if POCKET_DEFAUT in v.files else v.files[0]
+            invite = v[nom].astype(np.float32).reshape(1, -1, 1024)
+        # l'invite de la voix, lue une fois : chaque phrase repart de la
+        etat = {}
+        for k in range(self.n_couches):
+            etat["cache_%d" % k] = np.zeros((2, 1, 0, 16, 64), np.float32)
+            etat["offset_%d" % k] = np.zeros(1, np.int64)
+        self._pas(etat, np.zeros((1, 0, 32), np.float32), invite)
+        self.etat_voix = etat
+        self.vide = {}
+        for i in self.decodeur.get_inputs():
+            if i.name.startswith("mimi_"):
+                forme = [d if isinstance(d, int) else 0 for d in i.shape]      # un passe, vide
+                # « first » (le seul booleen) part a vrai : aucun son avant
+                self.vide[i.name] = (np.ones(forme, np.bool_) if "bool" in i.type
+                                     else np.zeros(forme, np.int64 if "int64" in i.type else np.float32))
+
+    def _pas(self, etat, latents, texte):
+        r = self.principal.run(None, dict(etat, sequence=latents, text_embeddings=texte))
+        for nom, v in zip(self.sorties_p, r[2:]):
+            etat[nom[4:]] = v                     # « new_cache_0 » -> « cache_0 »
+        return r[0], float(r[1].reshape(-1)[0])
+
+    def _son(self, ids, mots):
+        """Le son (float) d'une phrase deja coupee en jetons."""
+        np = self.np
+        etat = dict(self.etat_voix)
+        self._pas(etat, np.zeros((1, 0, 32), np.float32), self.table[np.array(ids)][None].astype(np.float32))
+        rien = np.zeros((1, 0, 1024), np.float32)
+        latent = np.full((1, 1, 32), np.nan, np.float32)        # « rien avant » : le debut
+        apres = 5 if mots <= 4 else 3                            # images gardees apres la fin jugee
+        ecart, fin, latents = math.sqrt(POCKET_TEMPERATURE), None, []
+        zero, un = np.zeros((1, 1), np.float32), np.ones((1, 1), np.float32)
+        for k in range(int(math.ceil((len(ids) / 3.0 + 2.0) / POCKET_IMAGE_S))):
+            c, z = self._pas(etat, latent, rien)
+            if fin is None and k >= 6 and z > POCKET_FIN:
+                fin = k
+            if fin is not None and k >= fin + apres:
+                break
+            x = self.alea.normal(0.0, ecart, (1, 32)).astype(np.float32)
+            x = x + self.flux.run(None, {"c": c, "s": zero, "t": un, "x": x})[0]
+            latent = x.reshape(1, 1, 32)
+            latents.append(latent)
+        sons, d = [], dict(self.vide)
+        for i in range(0, len(latents), 12):
+            r = self.decodeur.run(None, dict(d, latent=np.concatenate(latents[i:i + 12], axis=1)))
+            for nom, v in zip(self.sorties_d, r[1:]):
+                d[nom[4:]] = v
+            sons.append(r[0].reshape(-1))
+        return np.concatenate(sons) if sons else np.zeros(0, np.float32)
+
+    def _morceaux(self, phrase):
+        """Une phrase trop longue, coupee a une virgule, sinon a un espace."""
+        if len(self.jetons(phrase)) <= POCKET_MAX_JETONS:
+            return [phrase]
+        milieu = len(phrase) // 2
+        for motif in (r",\s", r"\s"):
+            coupes = [m.end() for m in re.finditer(motif, phrase)]
+            if coupes:
+                c = min(coupes, key=lambda p: abs(p - milieu))
+                a, b = phrase[:c].strip(" ,"), phrase[c:].strip(" ,")
+                if a and b:
+                    return self._morceaux(texte_pocket(a)) + self._morceaux(texte_pocket(b))
+        return [phrase]
+
+    def moteur(self):
+        return "CPUExecutionProvider"
+
+    def mesurer(self, texte=None):
+        """Le temps de calcul par seconde de parole, sur une phrase de Jarvis."""
+        t0 = time.perf_counter()
+        sons = list(self.phrases(texte or "Bonjour, je vous ecoute.", 1.0))
+        calcul = time.perf_counter() - t0
+        duree = sum(len(x) for x in sons) / float(self.frequence)
+        return calcul / duree if duree > 0 else None
+
+    def phrases(self, texte, lenteur=1.0, **kw):
+        for p in decouper_phrases(texte) or [texte]:
+            p = texte_pocket(p)
+            for bout in self._morceaux(p) if p else []:
+                son = self._son(self.jetons(bout), len(bout.split()))
+                if len(son):
+                    yield son_propre(etirer(son, lenteur, self.frequence), self.frequence)
+
+
+# ======================================================================
 #  LA DOUBLE TRANSMISSION -- LUI COUPER LA PAROLE
 #
 #  « Il faut que ce soit une discussion a double transmission, comme les
@@ -3353,6 +3898,7 @@ class Oreille:
         self.det.seuil, self.det.seuil_verifie = seuils_detection(
             self.reglages.get("sensibilite", 0.5), self.reglages.get("seuil_perso"), tolerant)
         self.det.seuil_hey = seuil_hey(self.reglages.get("sensibilite", 0.5), self.reglages.get("hey", True))
+        self.det.seuil_nom = seuil_nom(self.reglages.get("sensibilite", 0.5))
         self.det.tolerance = TOLERANCE_FACTEUR if tolerant else 0
         n = self.reglages.get("niveau_voix")
         self.det.niveau_appris = float(n) if isinstance(n, (int, float)) and n > 0 else None
@@ -3520,7 +4066,8 @@ class Oreille:
     def _repli(self, d):
         """Sans lecture : un des appels de ce doute etait-il tout pres du seuil ?"""
         appels = [(d["reveil"]["par"], d["reveil"]["score"])] + list(d.get("autres") or [])
-        return any(p == "voix" and s <= VERIF_REPLI_FACTEUR * self.det.seuil for p, s in appels)
+        return any((p == "voix" and s <= VERIF_REPLI_FACTEUR * self.det.seuil)
+                   or (p == "nom" and s >= NOM_REPLI * self.det.seuil_nom) for p, s in appels)
 
     def _issue(self, issue):
         # pour l'indicateur de detection : ce qu'est devenu le dernier « a verifier »
@@ -3901,7 +4448,10 @@ def oreille_enfant(port, secret, dossier, source=None, jouer_son=None, loopback=
     if loopback is None and source is None and os.name == "nt":
         loopback = Loopback()
     try:
-        oreille = Oreille(Empreintes(dossier), sortie, jouer_son or jouer, loopback)
+        empreintes = Empreintes(dossier)
+        if empreintes is not None:
+            empreintes.nom_m = charger_nom()     # « Jarvis », dit en francais
+        oreille = Oreille(empreintes, sortie, jouer_son or jouer, loopback)
     except Exception as e:
         sortie({"evt": "erreur", "message": "modeles illisibles : %s" % str(e)[:160]})
         return
@@ -4307,8 +4857,12 @@ def voix_enfant(port, secret, lecteur=None):
                 # UNE VOIX PAR LANGUE, chargees l'une apres l'autre : l'anglais
                 # de Jarvis (Kokoro) et le francais du mode psy (Piper).
                 cle = str(c.get("cle") or "fr")
-                ph = Phonemiseur(c["bibliotheque"], c["donnees"], c.get("espeak", "fr"))
-                if c.get("moteur") == "kokoro":
+                # Pocket TTS lit le texte lui-meme : pas de phonemes, pas d'espeak
+                ph = (None if c.get("moteur") == "pocket" else
+                      Phonemiseur(c["bibliotheque"], c["donnees"], c.get("espeak", "fr")))
+                if c.get("moteur") == "pocket":
+                    syn = SynthesePocket(c["modele"], c["voix_fichier"], c.get("voix"), c.get("fils", 2))
+                elif c.get("moteur") == "kokoro":
                     syn = SyntheseKokoro(c["modele"], c["voix_fichier"], ph, c.get("voix", KOKORO_DEFAUT),
                                          c.get("fils", 4), c.get("langue", "en"))
                 else:
