@@ -28,7 +28,6 @@ quand les modeles d'openWakeWord et espeak-ng sont la (la CI les installe) :
     JARVIS_MODELES=<dossier des 3 .onnx> python outils/test_jarvis.py
 """
 import base64
-import hashlib
 import importlib.util
 import io
 import json
@@ -2141,145 +2140,6 @@ class SeulementMaVoix(unittest.TestCase):
             o.trame(trame())
         o.trame(trame(parole=True, marque=True))
         self.assertIn("reveil", [e["evt"] for e in sorties])
-
-
-class NomEcrit(EmpreintesEcrites):
-    """Des empreintes quelconques, et la note du detecteur francais dictee par
-    le test."""
-
-    def __init__(self):
-        super().__init__()
-        self.notes, self.note_nom = [], 0.0
-
-    def trame(self, x):
-        self.note_nom = self.notes.pop(0) if self.notes else 0.0
-        return super().trame(x)
-
-
-@unittest.skipUnless(NUMPY, "numpy absent")
-class LeNomDitEnFrancais(unittest.TestCase):
-    """« Je galere encore a l'appeler. » Le detecteur francais entend « Jarvis »
-    sans rien avoir appris, meme dit bas dans un micro faible ; et la
-    transcription ne peut plus rejeter un appel dont il est sur."""
-
-    def setUp(self):
-        self.g = J.normer(np.random.default_rng(7).normal(size=(9, 96)))
-        self.e = NomEcrit()
-        self.sorties = []
-        self.o = J.Oreille(self.e, self.sorties.append)
-        self.o.niveau_vu = float("inf")
-        self.o.det.vad = VadScripte()
-        self.config()
-
-    def config(self, **k):
-        self.o.commande(dict({"cmd": "config", "gabarits": [], "son": False, "verifier_tout": True}, **k))
-
-    def dire(self, notes, rms=1500, voix=0.9, vecteurs=None):
-        for i, n in enumerate(notes):
-            if vecteurs is not None and i < len(vecteurs):
-                self.e.a_venir.append(np.asarray(vecteurs[i], np.float32))
-            self.e.notes.append(n)
-            x = (np.sin(np.arange(J.TRAME) * 0.3) * rms * 1.414).astype(np.int16)
-            x[1] = int(1000 * voix)
-            self.o.trame(x)
-
-    def silence(self, n):
-        self.dire([0.0] * n, rms=12, voix=0.02)
-
-    def evts(self, quoi):
-        return [e for e in self.sorties if e["evt"] == quoi]
-
-    def test_un_nom_net_le_reveille_sans_transcription(self):
-        self.silence(20)
-        self.dire([0, 0, 0.1, 0.97, 0.99, 0.98])
-        self.assertEqual([e["par"] for e in self.evts("reveil")], ["nom"])
-        self.assertEqual(self.evts("verifier"), [], "la transcription lisait « Service » et le rejetait")
-
-    def test_dit_bas_dans_un_micro_faible(self):
-        """130 de niveau : sous les deux planchers fixes (300 et 150)."""
-        self.silence(20)
-        self.dire([0, 0, 0.1, 0.97, 0.99], rms=130)
-        self.assertEqual(len(self.evts("reveil")), 1)
-        # et la demande qui suit, dite au meme niveau, est bien entendue
-        self.dire([0.0] * 20, rms=130)
-        self.silence(20)
-        self.assertEqual(len(self.evts("phrase")), 1)
-        self.assertEqual(self.evts("vide"), [])
-
-    def test_une_seule_trame_ne_suffit_pas(self):
-        self.silence(20)
-        self.dire([0, 0, 0, 0.99, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
-        self.assertEqual(self.evts("reveil"), [])
-
-    def test_sans_voix_ce_n_est_pas_lui(self):
-        """Un bruit que le reseau prendrait pour son nom : personne ne parle."""
-        self.silence(20)
-        self.dire([0, 0, 0.99, 0.99, 0.99], voix=0.05)
-        self.silence(10)
-        self.assertEqual(self.evts("reveil") + self.evts("verifier"), [])
-
-    def test_pas_net_il_se_verifie(self):
-        self.silence(20)
-        self.dire([0, 0, 0.55, 0.6, 0.5])
-        self.silence(8)
-        self.assertEqual(self.evts("reveil"), [])
-        self.assertEqual([e["par"] for e in self.evts("verifier")], ["nom"])
-        self.o.commande({"cmd": "verifie", "ok": True, "n": self.evts("verifier")[0]["n"]})
-        self.assertEqual(len(self.evts("reveil")), 1)
-
-    def test_pas_net_mais_ta_facon_de_le_dire(self):
-        """Deux temoins : la note hesite, mais ca ressemble a un « Jarvis » appris."""
-        bruit = np.random.default_rng(5).normal(size=self.g.shape)
-        v = J.normer(self.g + 0.03 * bruit)
-        self.config(gabarits=[self.g.tolist()])
-        self.o.det.seuil = 1e-6                       # la voix apprise seule ne suffit pas
-        self.assertLess(J.distance_eveil(self.g, v), self.o.det.seuil_verifie)
-        self.silence(20)
-        self.dire([0.0] * 7 + [0.6, 0.6], vecteurs=v)
-        self.assertEqual([e["par"] for e in self.evts("reveil")], ["nom"])
-
-    def test_seulement_ma_voix_ecarte_la_tele_au_fond(self):
-        self.config(gabarits=[self.g.tolist()], niveau_voix=1500.0, ma_voix=True)
-        self.silence(20)
-        self.dire([0, 0, 0.99, 0.99, 0.99], rms=300)
-        self.silence(30)
-        self.assertEqual(self.evts("reveil"), [])
-        self.assertGreater(self.o.det.trop_loin, 0)
-        self.dire([0, 0, 0.99, 0.99], rms=1200)
-        self.assertEqual(len(self.evts("reveil")), 1)
-
-    def test_pendant_qu_il_parle_sa_voix_ne_le_reveille_pas(self):
-        self.silence(20)
-        self.o.commande({"cmd": "parole", "actif": True, "nom": True})
-        self.dire([0, 0, 0.99, 0.99, 0.99])
-        self.assertEqual(self.evts("reveil"), [])
-
-    def test_le_seuil_suit_la_sensibilite(self):
-        self.assertEqual(J.seuil_nom(0.5), 0.9)
-        self.assertGreater(J.seuil_nom(0.0), 0.95)
-        self.assertLess(J.seuil_nom(1.0), 0.75)
-
-    def test_sans_le_fichier_rien_ne_change(self):
-        vrai = J.chemin_nom
-        J.chemin_nom = lambda: None
-        try:
-            self.assertIsNone(J.charger_nom())
-        finally:
-            J.chemin_nom = vrai
-        d = J.Detecteur(SansMot())
-        self.assertIsNone(d.trame(trame(parole=True)))
-        self.assertIsNone(d.note_du_nom())
-
-    def test_le_fichier_livre(self):
-        """Le detecteur est a cote de jarvis.py, petit, et il se calcule."""
-        r = J.charger_nom()
-        self.assertIsNotNone(r, "jarvis_fr.npz manque")
-        self.assertLess(os.path.getsize(J.chemin_nom()), 400000)
-        self.assertEqual(r.note(np.zeros((5, 96), np.float32)), 0.0, "pas assez d'empreintes : rien")
-        self.assertTrue(0.0 <= r.note(np.repeat(r.p["mu"][None], 16, 0)) <= 1.0)
-        spec = open(os.path.join(os.path.dirname(J.__file__), "MachiTool.spec"), encoding="utf-8").read()
-        for f in (J.NOM_MODELE, J.VOIX_POCKET_FICHIER):
-            self.assertIn(f, spec, "absent de l'exe")
 
 
 @unittest.skipUnless(NUMPY, "numpy absent")
@@ -6543,7 +6403,7 @@ class DansMachiTool(unittest.TestCase):
         try:
             m.kokoro_present = lambda: True
             m.CFG["jarvis_langue"] = "fr"
-            m.CFG["jarvis_voix_fr"] = "fr_jarvis"
+            self.assertEqual(m.voix_fr_choisie(m.CFG), "fr_jarvis", "Kokoro par defaut")
             (fr,) = m.charges_voix(m.CFG)
             self.assertEqual((fr["cle"], fr["moteur"], fr["espeak"], fr["langue"], fr["voix"]),
                              ("fr", "kokoro", "fr", "fr", "fr_jarvis"))
@@ -6559,52 +6419,9 @@ class DansMachiTool(unittest.TestCase):
             self.assertEqual(fr["moteur"], "piper")
             self.assertFalse(m.kokoro_voulu(m.CFG))
             m.CFG["jarvis_voix_fr"] = "n'importe quoi"
-            self.assertEqual(m.voix_fr_choisie(m.CFG), J.POCKET_DEFAUT)
+            self.assertEqual(m.voix_fr_choisie(m.CFG), "fr_jarvis")
         finally:
             m.kokoro_present, m.bibli_espeak, m.piper_pret = origines
-
-    def test_sa_voix_francaise_par_pocket(self):
-        """La voix par defaut : Pocket TTS, sans Kokoro ni espeak ; Piper parle
-        tant qu'elle n'est pas arrivee en entier."""
-        m = self.m
-        origines = (m.pocket_present, m.piper_pret, m.kokoro_present)
-        m.piper_pret = lambda cfg: {"nom": "fr_FR-tom-medium", "modele": "tom.onnx", "locuteur": 0}
-        m.kokoro_present = lambda: False
-        m.CFG["jarvis_langue"] = "fr"
-        m.CFG.pop("jarvis_voix_fr", None)
-        try:
-            self.assertEqual(m.voix_fr_choisie(m.CFG), J.POCKET_DEFAUT)
-            self.assertEqual(m.CONFIG_DEFAUT["jarvis_voix_fr"], J.POCKET_DEFAUT)
-            self.assertFalse(m.kokoro_voulu(m.CFG), "340 Mo de moins a telecharger")
-            m.pocket_present = lambda: False
-            self.assertEqual(m.charges_voix(m.CFG)[0]["moteur"], "piper")
-            m.pocket_present = lambda: True
-            (fr,) = m.charges_voix(m.CFG)
-            self.assertEqual((fr["cle"], fr["moteur"], fr["voix"]), ("fr", "pocket", J.POCKET_DEFAUT))
-            self.assertTrue(os.path.isfile(fr["voix_fichier"]))
-        finally:
-            m.pocket_present, m.piper_pret, m.kokoro_present = origines
-
-    def test_un_fichier_de_voix_remplace_est_refuse(self):
-        m = self.m
-        vrais, dossier = dict(J.POCKET_FICHIERS), m.dossier_pocket
-        tmp = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, tmp, True)
-        m.dossier_pocket = lambda: tmp
-        bon = b"b" * 50
-        try:
-            m._jv.POCKET_FICHIERS.clear()
-            m._jv.POCKET_FICHIERS["a.onnx"] = (50, hashlib.sha256(bon).hexdigest())
-            self.assertFalse(m.preparer_pocket(m.CFG, ouvrir=lambda u: FausseReponse(b"x" * 50)))
-            self.assertEqual(m.POCKET["etat"], "erreur")
-            self.assertEqual(os.listdir(tmp), [], "le mauvais fichier ne reste pas")
-            self.assertTrue(m.preparer_pocket(m.CFG, ouvrir=lambda u: FausseReponse(bon)))
-            self.assertTrue(m.pocket_present())
-        finally:
-            m._jv.POCKET_FICHIERS.clear()
-            m._jv.POCKET_FICHIERS.update(vrais)
-            m.dossier_pocket = dossier
-            m.POCKET.update(etat="absent", progres=0.0, message="")
 
     def mains(self, reponses, code="4815", ecran=False, code_actif=True):
         """Jarvis avec ses mains : BrainDebugger est remplace par `reponses` (une
@@ -9943,105 +9760,6 @@ class TranscriptionAncree(unittest.TestCase):
         w = J.rendre_en_memoire(Syn(), "Je vous écoute.")
         with wave.open(io.BytesIO(w)) as ww:
             self.assertEqual((ww.getframerate(), ww.getnframes()), (16000, 16000))
-
-
-@unittest.skipUnless(NUMPY, "numpy absent")
-class TranscriptionAvecVocabulaire(unittest.TestCase):
-    """« Il galere encore a comprendre exactement ma phrase. » Le moteur a qui
-    on dit la langue, et a qui on souffle les noms qu'il ne connait pas."""
-
-    PIECES = {0: " J", 1: "ar", 2: "vie", 3: "vis", 4: " ser", 5: "vice", 6: " la", 7: ""}
-
-    def test_un_presque_pareil_cede_la_place(self):
-        v = J.Vocabulaire(["Jarvis"])
-        s = np.full(8, -20.0, np.float32)
-        s[2], s[3] = 0.0, -2.5                        # il entend « Jarvie », « Jarvis » juste derriere
-        self.assertEqual(v.choisir(s, "jar", self.PIECES), 3)
-        s[3] = -5.0                                    # trop loin : on garde ce qu'il a entendu
-        self.assertEqual(v.choisir(s, "jar", self.PIECES), 2)
-        s[3] = -2.5
-        self.assertEqual(v.choisir(s, "ser", self.PIECES), 2, "« vis » ne continue aucun mot connu ici")
-
-    def test_les_accents_et_les_debuts(self):
-        v = J.Vocabulaire(["luminosité", "ok"])
-        self.assertIn("luminosite", v.debuts)
-        self.assertNotIn("l", v.debuts, "une lettre seule n'annonce rien")
-        self.assertEqual(v.mots, {"luminosite"}, "un mot trop court ferait du bruit")
-        self.assertEqual(v.suite("lumi", "nosité"), "luminosite")
-        self.assertEqual(v.suite("lumi", " la"), "la")
-
-    def test_un_moteur_d_une_autre_forme_n_est_pas_touche(self):
-        class Autre:
-            pass
-        self.assertFalse(J.poser_vocabulaire(Autre(), J.Vocabulaire(["jarvis"])))
-
-    def test_un_long_son_se_coupe_dans_un_silence(self):
-        f = 16000
-        son = np.random.default_rng(1).normal(0, 0.1, 50 * f).astype(np.float32)
-        son[22 * f:22 * f + f // 2] = 0.0
-        m = J.couper_aux_silences(son, f)
-        self.assertEqual(sum(len(x) for x in m), len(son), "rien ne se perd")
-        self.assertTrue(all(len(x) <= J.MORCEAU_MAX_S * f for x in m))
-        self.assertAlmostEqual(len(m[0]) / f, 22.25, delta=0.25)
-        self.assertEqual(len(J.couper_aux_silences(son[:5 * f], f)), 1)
-
-    def test_la_langue_est_dite(self):
-        vus = []
-
-        class M:
-            def recognize(self, son, **k):
-                vus.append(k)
-                return " bonjour "
-        self.assertEqual(J.reconnaitre_langue(M(), np.zeros(16000, np.float32), 16000), "bonjour")
-        self.assertEqual(vus, [{"sample_rate": 16000, "language": "fr", "verbatim": False}])
-
-
-class LaVoixPocket(unittest.TestCase):
-    """Sa voix francaise, sans le modele : ses jetons, son texte, son debit."""
-
-    def jetons(self):
-        vocab = [["<unk>", 0.0]] + [["<0x%02X>" % i, 0.0] for i in range(256)] + [
-            ["\u2581", -3.0], ["\u2581bon", -5.0], ["jour", -5.0], ["\u2581bonjour", -7.0], ["b", -6.0],
-            ["o", -6.0], ["n", -6.0], [".", -3.0]]
-        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as f:
-            json.dump({"model": {"vocab": vocab}}, f)
-        self.addCleanup(os.remove, f.name)
-        return J.JetonsPocket(f.name), {m: i for i, (m, _) in enumerate(vocab)}
-
-    def test_la_suite_la_plus_probable(self):
-        j, ids = self.jetons()
-        self.assertEqual(j("bonjour."), [ids["\u2581bonjour"], ids["."]])
-        self.assertEqual(j("bon"), [ids["\u2581bon"]])
-
-    def test_un_caractere_inconnu_se_lit_octet_par_octet(self):
-        j, ids = self.jetons()
-        self.assertEqual(j("\u00e9"), [ids["\u2581"], ids["<0xC3>"], ids["<0xA9>"]])
-
-    def test_le_texte_qu_il_sait_lire(self):
-        self.assertEqual(J.texte_pocket("« bonsoir »"), "Bonsoir.")
-        self.assertEqual(J.texte_pocket("voil\u00e0 : c\u2019est fait"), "Voil\u00e0, c'est fait.")
-        self.assertEqual(J.texte_pocket("Tu es l\u00e0 ?"), "Tu es l\u00e0 ?")
-        self.assertEqual(J.texte_pocket(" ... "), "", "rien a dire")
-
-    @unittest.skipUnless(NUMPY, "numpy absent")
-    def test_le_debit_change_pas_la_hauteur(self):
-        f = 24000
-        son = np.sin(2 * np.pi * 120 * np.arange(f) / f).astype(np.float32)
-        for lenteur in (0.8, 1.25):
-            y = J.etirer(son, lenteur, f)
-            self.assertAlmostEqual(len(y) / len(son), lenteur, delta=0.01)
-            s = np.abs(np.fft.rfft(y[2400:-4800] * np.hanning(len(y) - 7200)))
-            self.assertAlmostEqual(np.argmax(s) * f / (len(y) - 7200), 120, delta=3)
-        self.assertIs(type(J.etirer(son, 1.0, f)), np.ndarray)
-        self.assertEqual(len(J.etirer(son, 1.0, f)), len(son))
-
-    @unittest.skipUnless(NUMPY, "numpy absent")
-    def test_les_voix_livrees(self):
-        with np.load(J.chemin_voix_pocket(), allow_pickle=False) as v:
-            self.assertEqual(sorted(v.files), sorted(J.VOIX_POCKET_FR), "une voix proposee sans son invite")
-            self.assertTrue(all(v[n].shape[1] == 1024 and np.isfinite(v[n]).all() for n in v.files))
-        self.assertIn(J.POCKET_DEFAUT, J.VOIX_POCKET_FR)
-
 
 class mock_urlopen:
     def __init__(self, m, reponse):

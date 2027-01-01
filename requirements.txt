@@ -10,13 +10,13 @@ soundcard
 pywin32; sys_platform == "win32"
 # Jarvis regle le volume de chaque appli : le melangeur de Windows.
 pycaw; sys_platform == "win32"
-# La dictee locale (Cohere Transcribe 2, ou Parakeet V3, en ONNX). Le modele,
+# La dictee locale (le moteur de Handy : Parakeet V3 en ONNX). Le modele,
 # lui, n'est pas dans l'exe : repris de Handy ou telecharge a la demande.
 # Sous Windows, la version DirectML : le meme module, plus la carte graphique
 # (DirectX 12) pour la voix de Jarvis (Kokoro) -- voir session_kokoro.
 onnxruntime; sys_platform != "win32"
 onnxruntime-directml; sys_platform == "win32"
-onnx-asr>=0.14.0,<0.15
+onnx-asr
 # Le panneau LED (MatrixPortal S3) : le port serie USB.
 pyserial
 # Les autorites de certification de Mozilla, en plus du magasin de Windows :

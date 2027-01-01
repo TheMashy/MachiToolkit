@@ -20,7 +20,6 @@ meme interface (`recognize(son, sample_rate=...)`).
 
     python outils/test_dictee.py
 """
-import hashlib
 import http.client
 import http.server
 import importlib.util
@@ -97,7 +96,6 @@ class Dictee(unittest.TestCase):
         self.m.DOSSIER = os.path.join(self.tmp, "machi")
         os.makedirs(self.m.DOSSIER)
         self.m.DICTEE.update(etat="absent", progres=0.0, source=None, message="")
-        self.m.CFG["dictee_moteur"] = "parakeet"      # l'ancien moteur ; le nouveau : voir NouveauMoteur
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -393,138 +391,6 @@ except Exception:
     ONNX = False
 
 
-class NouveauMoteur(unittest.TestCase):
-    """« Il galere encore a comprendre exactement ma phrase. » Cohere Transcribe 2
-    a la place de Parakeet -- qui reste tant que l'autre n'est pas la, ou s'il
-    ne se charge pas sur ce PC."""
-
-    BONS = {"encoder-model.int8.onnx": b"e" * 300, "vocab.txt": b"v" * 40}
-
-    def setUp(self):
-        self.tmp = tempfile.mkdtemp()
-        os.environ["APPDATA"] = os.path.join(self.tmp, "appdata")
-        self.m = m = charger_module(self.tmp)
-        m.DOSSIER = os.path.join(self.tmp, "machi")
-        os.makedirs(m.DOSSIER)
-        m.DICTEE.update(etat="absent", progres=0.0, source=None, message="")
-        m.CFG.pop("dictee_moteur", None)
-        m.CFG["jarvis_langue"] = "fr"
-        m.onnx_asr_recent = lambda: True
-        m.dictee_possible = lambda: True
-        m.memoire_libre_mo = lambda: 8000
-        for nom in m.MOTEURS:
-            m.MOTEURS[nom]["fichiers"] = {n: (len(b), hashlib.sha256(b).hexdigest()) for n, b in self.BONS.items()}
-        self.vus = []
-
-    def tearDown(self):
-        self.m._arreter_moteur()
-        shutil.rmtree(self.tmp, ignore_errors=True)
-
-    def ouvrir(self, url):
-        self.vus.append(url)
-        return FausseReponse(self.BONS[url.rsplit("/", 1)[1]])
-
-    def poser(self, nom):
-        d = self.m.dossier_moteur(nom)
-        os.makedirs(d, exist_ok=True)
-        fichiers = self.BONS if nom != "parakeet" else {n: b"x" for n in self.m.DICTEE_FICHIERS}
-        for n, b in fichiers.items():
-            with open(os.path.join(d, n), "wb") as f:
-                f.write(b)
-
-    def test_un_pc_neuf_prend_le_nouveau(self):
-        self.assertEqual(self.m.preparer_dictee(ouvrir=self.ouvrir), "pret")
-        self.assertEqual(self.m.moteur_en_service(), "rapide")
-        self.assertTrue(all("cohere-transcribe-2.0-nano" in u for u in self.vus), self.vus)
-        self.assertFalse(any("/main/" in u for u in self.vus), "une version precise, pas la derniere venue")
-
-    def test_l_ancien_transcrit_pendant_que_le_nouveau_arrive(self):
-        m = self.m
-        self.poser("parakeet")
-        self.assertEqual(m.etat_dictee()["etat"], "pret")
-        self.assertEqual(m.moteur_en_service(), "parakeet")
-        lances = []
-        self.assertTrue(m.mettre_a_jour_moteur(m.CFG, lancer=lances.append))
-        self.assertFalse(m.mettre_a_jour_moteur(m.CFG, lancer=lances.append), "un seul telechargement a la fois")
-        m.MOTEUR_MAJ["etat"] = "absent"
-        self.assertTrue(m.preparer_moteur("rapide", ouvrir=self.ouvrir))
-        self.assertEqual(m.moteur_en_service(), "rapide")
-        self.assertFalse(m.mettre_a_jour_moteur(m.CFG, lancer=lances.append), "plus rien a faire venir")
-        self.assertEqual(len(lances), 1)
-
-    def test_un_fichier_abime_est_refuse_et_retente_plus_tard(self):
-        m = self.m
-        self.poser("parakeet")
-        self.assertFalse(m.preparer_moteur("rapide", ouvrir=lambda u: FausseReponse(
-            b"z" * len(self.BONS[u.rsplit("/", 1)[1]]))))
-        self.assertEqual(m.moteur_en_service(), "parakeet")
-        t = time.time()
-        self.assertFalse(m.mettre_a_jour_moteur(m.CFG, maintenant=t, lancer=lambda f: None), "pas tout de suite")
-        self.assertTrue(m.mettre_a_jour_moteur(m.CFG, maintenant=t + 3600, lancer=lambda f: None))
-
-    def test_le_precis_seulement_si_la_memoire_suffit(self):
-        m = self.m
-        m.CFG["dictee_moteur"] = "precis"
-        self.poser("precis")
-        self.poser("rapide")
-        self.assertEqual(m.moteur_en_service(libre=8000), "precis")
-        self.assertEqual(m.moteur_en_service(libre=2000), "rapide")
-
-    def test_la_langue_dite_au_moteur(self):
-        m = self.m
-        self.assertEqual(m.langue_dictee({"jarvis_langue": "fr"}), "fr")
-        self.assertEqual(m.langue_dictee({"jarvis_langue": "en"}), "auto", "on lui parle dans les deux")
-        commande = m._commande_moteur(1, "s", ("rapide", "fr"))
-        self.assertEqual(commande[-2:], ["rapide", "fr"])
-        self.assertEqual(m._commande_moteur(1, "s")[-1], "s")
-
-    @unittest.skipUnless(NUMPY, "numpy absent")
-    def test_un_moteur_qui_ne_se_charge_pas_laisse_sa_place(self):
-        """Un pilote, une DLL, une memoire trop juste : sans ca, Jarvis restait
-        sourd avec l'ancien moteur a cote, intact."""
-        m = self.m
-        self.poser("parakeet")
-        self.poser("rapide")
-        script = os.path.join(self.tmp, "faux.py")
-        with open(script, "w", encoding="utf-8") as f:
-            f.write(FAUX_ENFANT)
-        casse = os.path.join(self.tmp, "casse.py")
-        with open(casse, "w", encoding="utf-8") as f:
-            f.write(FAUX_ENFANT.replace("charger=lambda: Ancre() if os.environ.get(\"FAUX_ANCRE\") else Faux()",
-                                        "charger=lambda: 1 / 0"))
-        lances = []
-
-        def commande(port, secret, moteur=()):
-            lances.append(moteur[0] if moteur else "parakeet")
-            return [sys.executable, casse if moteur else script, os.path.join(RACINE, "machi_tool.py"),
-                    str(port), secret]
-        m._commande_moteur = commande
-        m.DICTEE["etat"] = "pret"
-        self.assertTrue(m.transcrire(wav(1.0)).startswith("bonjour|"))
-        self.assertEqual(lances, ["rapide", "parakeet"])
-        self.assertEqual(m.moteur_en_service(), "parakeet")
-
-    @unittest.skipUnless(NUMPY, "numpy absent")
-    def test_le_nouveau_arrive_le_moteur_change_a_la_phrase_suivante(self):
-        m = self.m
-        self.poser("parakeet")
-        script = os.path.join(self.tmp, "faux.py")
-        with open(script, "w", encoding="utf-8") as f:
-            f.write(FAUX_ENFANT)
-        lances = []
-
-        def commande(port, secret, moteur=()):
-            lances.append(moteur)
-            return [sys.executable, script, os.path.join(RACINE, "machi_tool.py"), str(port), secret]
-        m._commande_moteur = commande
-        m.DICTEE["etat"] = "pret"
-        m.transcrire(wav(1.0))
-        self.poser("rapide")
-        m.transcrire(wav(1.0))
-        m.transcrire(wav(1.0))
-        self.assertEqual(lances, [(), ("rapide", "fr")])
-
-
 class Discretion(unittest.TestCase):
     """Par defaut onnxruntime prend TOUS les coeurs : le PC gelait pendant la
     dictee. La moitie, et pas d'arene gardee apres usage."""
@@ -631,7 +497,7 @@ class Route(unittest.TestCase):
         code, etat = self.appel("GET", "/dictee")
         self.assertEqual(code, 200)
         self.assertEqual(etat["etat"], "absent")
-        self.assertIn(etat["taille_mo"], (456, 490), "le moteur a telecharger")
+        self.assertEqual(etat["taille_mo"], 456)
         self.assertFalse(etat["handy"])
 
     def test_pas_pret_la_route_le_dit(self):
